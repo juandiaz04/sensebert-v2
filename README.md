@@ -22,13 +22,21 @@ Already a pro? Just edit this README.md and make it your own. Want to make it ea
 
 .
 ├── clustering_concepts.ipynb # Notebook for multi-class non-supervised classification
-├── create_dataset.py # Script for data collection and 
+
+├── create_dataset.py # Script for data collection and preprocessing
+
 ├── data/
+
 |   ├── input_dataset.pkl
+
 |   ├── results.csv
+
 ├── predict.py
+
 ├── train.py
+
 ├── valid_binary.py
+
 └── valid_cluster.py
 
 ## Usage
