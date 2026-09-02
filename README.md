@@ -18,17 +18,73 @@ To make it easy for you to get started with GitLab, here's a list of recommended
 
 Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
 
-## Add your files
+## File tree
 
-- [ ] [Create](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#create-a-file) or [upload](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#upload-a-file) files
-- [ ] [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+.
+├── clustering_concepts.ipynb # Notebook for multi-class non-supervised classification
+├── create_dataset.py # Script for data collection and 
+├── data/
+|   ├── input_dataset.pkl
+|   ├── results.csv
+├── predict.py
+├── train.py
+├── valid_binary.py
+└── valid_cluster.py
 
+## Usage
+
+1. Dataset creation
+
+- Data Collection:
+
+```bash
+python create_dataset.py --initial-protein <UNIPROT_ID> --model-location <ESM_MODEL_PATH> --dms-input <DMS_INPUT_FILE> --dms-output <OUTPUT_DIR> [--offset-idx <OFFSET>] [--mutation-col <MUTATION_COLUMN>]
 ```
-cd existing_repo
-git remote add origin https://medal.ctb.upm.es/internal/gitlab/jdiaz/2026_diaz_lara_ms_acs.git
-git branch -M main
-git push -uf origin main
+
+Ctrl + C to advance to the next step (Embedding Generation). The script will save partial progress to avoid data loss.
+
+- Embedding Generation:
+Ctrl + C to interrupt the process at any time. The script will save partial progress to avoid data loss.
+
+2. Training
+
+```bash
+python train.py --input <PKL_FILE> --output <OUTPUT_DIR> [--num-epochs <NUM_EPOCHS> --learning-rate <LEARNING_RATE> --device <cuda/cpu> --test-size <TEST_SIZE>]
 ```
+
+3. Validation
+
+- Binary classification
+
+```bash
+python valid_binary.py --input <PKL_FILE> --output <OUTPUT_DIR> [--device <cuda/cpu> --test-size <TEST_SIZE> --weights <WEIGHTS_PATH>]
+```
+
+- Multi-class classification (clustering)
+
+```bash
+    python valid_cluster.py --input <input_file> \
+                            --keywords <keywords_file> \
+                            --gene <gene_symbol> \
+                            --gene-synonyms <synonym1> <synonym2> ... \
+                            --output-dir <output_directory> \
+                            [--ncbi-api-key <API_KEY>] \
+                            [--device <cuda|cpu>] \
+                            [--max-workers <num_threads>]
+```
+
+4. Inference
+
+- Binary classification
+
+```bash
+python predict.py -p <UniProt Accession or Entry Name> --esm_model <path to local ESM model .pt file> --weights <path to SenseBERT weights> --output_csv <output CSV path> --threshold <pathogenicity threshold> --batch_size <batch size for inference> --device <cuda or cpu>
+```
+
+- Multi-class classification (clustering)
+
+Implementation in Jupyter Notebook (clustering_concepts.ipynb)
+
 
 ## Integrate with your tools
 
@@ -53,51 +109,3 @@ Use the built-in continuous integration in GitLab.
 - [ ] [Set up protected environments](https://docs.gitlab.com/ee/ci/environments/protected_environments.html)
 
 ***
-
-# Editing this README
-
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
-
-## Suggestions for a good README
-
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
-
-## Name
-Choose a self-explaining name for your project.
-
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
-
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
-
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
-
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
-
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
-
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
-
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
-
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
-
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
-
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
-
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
-
-## License
-For open source projects, say how it is licensed.
-
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
