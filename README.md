@@ -1,6 +1,16 @@
-# 2026_Diaz_Lara_MS_ACS
+# Giving Sense to Missense: An Explainable AI Pipeline for Predicting Functional Mutations in 7TMD Receptors
 
+This repository contains code and pre-trained weights for the SenseBERT model, a supervised model that integrates functional and physicochemical context for missense variant effect prediction.
+SenseBERT outperforms most state-of-the-art models on the task of binary classification between benign and pathogenic missense mutations in 7TMD receptors.
+Also, the presence of a concept layer allows for a non-supervised classification of mutations by their functional effect.
 
+## Citation
+
+When published:
+
+- Giving Sense to Missense: An Explainable AI Pipeline for Predicting Functional Mutations in 7TMD Receptors (2026, ACS-MS).
+
+- Análisis estructural y funcional del receptor de la hormona foliculoestimulante (FSHR): impacto de variantes genéticas y modificaciones postraduccionales en la interacción con FSH y en la señalización celular (2026, Archivo Digital UPM).
 
 ## Getting started
 
