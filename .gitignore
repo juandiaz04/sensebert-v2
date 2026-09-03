@@ -1,0 +1,5 @@
+# Logs
+*.log
+
+# Batch unprocessed data
+data_partitions_complete/
