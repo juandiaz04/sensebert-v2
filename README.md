@@ -30,7 +30,10 @@ Already a pro? Just edit this README.md and make it your own. Want to make it ea
 ├── predict.py
 ├── train.py
 ├── valid_binary.py
-└── valid_cluster.py
+├── valid_cluster.py
+├── model.py
+├── utils.py
+└── environment.yml
 ```
 
 ## Usage
