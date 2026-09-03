@@ -33,8 +33,8 @@ from transformers import AutoTokenizer, AutoModel
 from sklearn.metrics.pairwise import cosine_similarity
 from create_dataset import extract_3d_structural_features
 
-from model_v2 import SenseBERT
-from utils_v2 import MutationEffectDataset
+from model import SenseBERT
+from utils import MutationEffectDataset
 from predict import fetch_uniprot_data, extract_structural_features, silent_evaluate
 
 # Static amino acid alphabet (This does not change between training and prediction)

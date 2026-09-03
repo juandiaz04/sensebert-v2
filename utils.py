@@ -16,7 +16,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from tqdm import tqdm
-from model_v2 import MutationEffectDataset
+from model import MutationEffectDataset
 from torch.utils.data import DataLoader
 import pandas as pd
 from sklearn.model_selection import train_test_split, GroupShuffleSplit, StratifiedGroupKFold
