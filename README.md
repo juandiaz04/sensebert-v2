@@ -17,17 +17,17 @@ When published:
 ``` bash
 .
 ├── clustering_concepts.ipynb # Notebook for multi-class non-supervised classification
-├── create_dataset.py # Script for data collection and preprocessing
+├── create_dataset.py # Data collection and preprocessing
 ├── data/
-|   ├── input_dataset.pkl
-|   ├── results.csv
-├── predict.py
-├── train.py
-├── valid_binary.py
-├── valid_cluster.py
-├── model.py
-├── utils.py
-└── environment.yml
+|   ├── input_dataset.pkl # Input for binary classification training and validation
+|   ├── results.csv # Results including pathogenicity score and concept vector, used as input for multi-class classification
+├── predict.py # Binary classification inference
+├── train.py # SenseBERT training
+├── valid_binary.py # Binary classification validation
+├── valid_cluster.py # Multi-class classification validation
+├── model.py # Model and dataset architecture
+├── utils.py # Utility functions
+└── environment.yml # Requirements for code execution
 ```
 
 ## Installation
