@@ -1,0 +1,24 @@
+name: sense-env
+channels:
+  - pytorch
+  - nvidia
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - numpy
+  - pandas
+  - scipy
+  - scikit-learn
+  - networkx
+  - matplotlib
+  - seaborn
+  - tqdm
+  - requests
+  - biopython
+  - transformers
+  - pytorch
+  - pytorch-cuda=12.1
+  - pip:
+    - fair-esm
+    - bioservices
