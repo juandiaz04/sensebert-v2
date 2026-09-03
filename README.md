@@ -30,6 +30,15 @@ When published:
 └── environment.yml
 ```
 
+## Installation
+
+``` bash
+git clone https://medal.ctb.upm.es/internal/gitlab/jdiaz/2026_diaz_lara_ms_acs.git && cd 2026_diaz_lara_ms_acs/
+
+conda env create -f environment.yml
+conda activate sense-env
+```
+
 ## Usage
 
 1. Dataset creation
