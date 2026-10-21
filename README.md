@@ -10,6 +10,8 @@ SenseBERT outperforms most state-of-the-art models at binary classification of b
 
 **V1:** Trains on information about the mutated amino acid, such as the domain and secondary structure around the mutation site and its post-translational modifications. It goes further than purely sequence-based models, but it is only fine-tuned on binary classification. If multi-class classification is run with V1 weights, the results will mostly reflect the pathogenicity of the mutation.
 
+Source code can be found in 'https://medal.ctb.upm.es/internal/gitlab/jdiaz/tfg_juan_diaz.git'
+
 **V2 (beta):** Adds a GNN layer (`ResidueGraphEncoder` in `sensebert/model.py`) that processes a graph of the protein's most stable complex. Each amino acid is a node carrying UniProt annotations (sites, PTM chemical type, topology) and 3D structural features (closeness, betweenness, salt bridges, interfaces with other residues or ligands, and AlphaFold pLDDT), along with its distance to the mutated residue in contact hops.
 
 An edge connects every pair of residues whose side-chain centers of mass are ≤ 5 Å apart (CA for glycine), plus every pair of sequence neighbours (i, i+1). For each mutation, the model looks at the residues within 2 contact hops of the mutated one, closest first, up to 48 nodes. These values are set in `sensebert/constants.json`.
@@ -38,7 +40,7 @@ This also installs the `sensebert/` package in editable mode (`pip install -e .`
 |---|---|
 | numpy, pandas, scipy | Data handling, statistics (Spearman, Mahalanobis) |
 | scikit-learn | Scaling, metrics, splits, decision-tree explainability |
-| networkx | Residue contact graphs (3D centralities, PTM graph features) |
+| networkx | Residue contact graphs (3D centralities, graph with functional features) |
 | matplotlib, seaborn | Training/validation plots |
 | tqdm, requests | Progress bars; UniProt / RCSB / AlphaFold DB / EBI APIs |
 | biopython | PDB parsing |
@@ -80,7 +82,7 @@ Pass the downloaded `.pth` file with `--weights` to the validation and inference
 ├── scripts/                       # Pipeline entry points
 │   ├── create_dataset.py          # Step 1: UniProt data collection, 3D features, ESM embeddings
 │   ├── foldx_features.py          # Step 2: FoldX stability/binding ddG features
-│   ├── compute_feature_graph.py   # Step 3: graph-based PTM proximity features
+│   ├── compute_feature_graph.py   # Step 3: graph-based fucntional proximity features
 │   ├── compute_protein_graph.py   # Step 4: residue graph store for V2
 │   ├── split.py                   # Optional: builds and inspects the train/valid/test split without training
 │   ├── train.py                   # Training
@@ -92,7 +94,7 @@ Pass the downloaded `.pth` file with `--weights` to the validation and inference
 │   ├── valid_cluster.py           # Functional validation of concept clusters
 │   └── contingence_tables.py      # Contingency tables for cluster validation
 ├── analysis/                      # One-off checks and exploratory tools
-│   ├── foldx_reproducibility_check.py
+│   ├── foldx_reproducibility_check.py # Checks for absence of bias between
 │   ├── stability_added_value.py
 │   ├── probe_graph_window.py
 │   ├── vocab_mapping_counts.py
@@ -135,14 +137,16 @@ python scripts/foldx_features.py --dataset dataset.pkl --output foldx_scan.csv \
 
 This step estimates the stability ddG of each mutation, and the binding ddG with `--include-binding` when a complex structure is available. It uses the PDB complex if one exists and falls back to the AlphaFold DB model otherwise.
 
-**3. PTM graph features** (`scripts/compute_feature_graph.py`)
+These calculations are not included in the training dataset, due to the low thorughput of the tool, but this script has been implemented as a reliable signal of protein stability upon mutation.
+
+**3. Feature graph construction** (`scripts/compute_feature_graph.py`)
 
 ```bash
-python scripts/compute_feature_graph.py --dataset dataset_foldx.pkl \
-    --output ptm_graph.csv --merged-output dataset_final.pkl [--radius 5]
+python scripts/compute_feature_graph.py --dataset dataset.pkl \
+    --output feature_graph.csv --merged-output dataset_final.pkl [--radius 5]
 ```
 
-For every mutated position, this step computes the hop distance to the nearest PTM, the number of PTMs within `--radius` hops, and a PTM density score over the residue contact graph.
+For every mutated position, this step computes the hop distance to the nearest functional feature, the number of features within `--radius` hops, and a feature density score over the residue contact graph.
 
 **4. Protein graph store** (`scripts/compute_protein_graph.py`, V2 only)
 
@@ -150,7 +154,7 @@ For every mutated position, this step computes the hop distance to the nearest P
 python scripts/compute_protein_graph.py --dataset dataset_final.pkl --output graph_store/
 ```
 
-This step builds the residue graph of each protein (one `<Protein_ID>.pkl` per protein) on the same structure used for the 3D, FoldX and PTM-graph features. Proteins whose sequence cannot be fetched get no graph, and the model then sees only the mutated residue for them.
+This step builds the residue graph of each protein (one `<Protein_ID>.pkl` per protein) on the same structure used for the 3D, FoldX and graph features. Proteins whose sequence cannot be fetched get no graph, and the model then sees only the mutated residue for them.
 
 ## Training
 
