@@ -10,7 +10,7 @@ SenseBERT outperforms most state-of-the-art models at binary classification of b
 
 **V1:** Trains on information about the mutated amino acid, such as the domain and secondary structure around the mutation site and its post-translational modifications. It goes further than purely sequence-based models, but it is only fine-tuned on binary classification. If multi-class classification is run with V1 weights, the results will mostly reflect the pathogenicity of the mutation.
 
-Source code may be found in 'https://medal.ctb.upm.es/internal/gitlab/jdiaz/tfg_juan_diaz.git'
+Source code can be found in 'https://medal.ctb.upm.es/internal/gitlab/jdiaz/tfg_juan_diaz.git'
 
 **V2 (beta):** Adds a GNN layer (`ResidueGraphEncoder` in `sensebert/model.py`) that processes a graph of the protein's most stable complex. Each amino acid is a node carrying UniProt annotations (sites, PTM chemical type, topology) and 3D structural features (closeness, betweenness, salt bridges, interfaces with other residues or ligands, and AlphaFold pLDDT), along with its distance to the mutated residue in contact hops.
 
