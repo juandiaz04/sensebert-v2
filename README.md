@@ -4,7 +4,7 @@
 
 SenseBERT is a supervised classification model for _missense_ mutations. It uses ESM as a structural base for transfer learning, and enriches its representations with features that describe the cellular, functional and physicochemical context of each mutation.
 
-SenseBERT outperforms most state-of-the-art models at binary classification of benign vs. pathogenic missense mutations in 7TMD receptors. Its concept layer also supports unsupervised classification of mutations by their functional effect.
+SenseBERT outperforms most state-of-the-art models at binary classification of benign vs. pathogenic missense mutations in 7TMD receptors. Its concept layer also supports unsupervised classification of mutations by functional effect.
 
 ## Model versions
 
