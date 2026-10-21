@@ -29,3 +29,4 @@ dependencies:
     - huggingface_hub<1.0
     - fair-esm
     - bioservices
+    - -e .  # installs the sensebert package (run from the repo root)

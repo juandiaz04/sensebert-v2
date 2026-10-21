@@ -1,12 +1,49 @@
-# Logs
-*.log
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+.ipynb_checkpoints/
 
-# Cache files
+# Editor / OS
 *.swp
+*.swo
+*~
+.vscode/
+*.code-workspace
+.DS_Store
 
-# Images not correctly saved
+# Logs and redirected stdout
+*.log
+salida*.csv
+
+# Images (architecture diagrams are kept for the README)
 *.png
 *.jpg
+!architecture/*.png
+
+# Datasets, graph stores and model weights (too large for GitHub)
+*.pkl
+*.pkl.gz
+*.pkl.tmp
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.npy
+*.npz
+graph_store/
+protein_graphs/
+results*/
+
+# Batch working directories
+work/
+data_partitions_complete/
+foldx_repro_work/
+foldx_work/
+mmseqs_work/
+partitions/
+ptm_graph_work/
 
 # Unused files
 ejemplo_api.json
@@ -18,15 +55,4 @@ protein_clusters_id30.csv
 prueba_log.py
 quantify_salt_bridge_overload.py
 window_graph_coverage.py
-README_v2.md 
-
-# Batch unprocessed data
-data_partitions_complete/
-foldx_repro_work/
-foldx_work/
-mmseqs_work/
-partitions/
-ptm_graph_work/
-
-# Non-valid inputs
-input_modelo_with_interactions.pkl
+README_v2.md
