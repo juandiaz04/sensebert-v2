@@ -1,0 +1,214 @@
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+/home/juand/.conda/envs/sense-env/lib/python3.11/site-packages/torch/jit/_script.py:1491: FutureWarning: `torch.jit.script` is deprecated. Please switch to `torch.compile` or `torch.export`.
+  warnings.warn(
+ECO: 621 códigos de evidencia experimental con curación manual (desde eco.obo)
+Cargando dataset: /mnt/Pandora/juand/results/results/multi_class_v2/cluster_scores_free.csv
+Extrayendo y normalizando L2 la matriz de conceptos...
+Cargando DeBERTa-v3-large...
+Loading weights:   0%|          | 0/394 [00:00<?, ?it/s]Loading weights: 100%|██████████| 394/394 [00:00<00:00, 6966.69it/s]
+Cargando BART-large...
+Loading weights:   0%|          | 0/515 [00:00<?, ?it/s]Loading weights: 100%|██████████| 515/515 [00:00<00:00, 6706.07it/s]
+Cargando RoBERTa-large...
+Loading weights:   0%|          | 0/393 [00:00<?, ?it/s]Loading weights: 100%|██████████| 393/393 [00:00<00:00, 7996.55it/s]
+[transformers] [1mRobertaForSequenceClassification LOAD REPORT[0m from: FacebookAI/roberta-large-mnli
+Key                         | Status     |  | 
+----------------------------+------------+--+-
+roberta.pooler.dense.bias   | UNEXPECTED |  | 
+roberta.pooler.dense.weight | UNEXPECTED |  | 
+
+Notes:
+- UNEXPECTED:	can be ignored when loading from different task/architecture; not ok if you expect identical arch.
+[transformers] You seem to be using the pipelines sequentially on GPU. In order to maximize efficiency please use a dataset
+
+Procesando 35568 mutaciones con PubMed + LLMs...
+Progreso: 50/35568 mutaciones analizadas.
+Progreso: 100/35568 mutaciones analizadas.
+Progreso: 150/35568 mutaciones analizadas.
+Progreso: 200/35568 mutaciones analizadas.
+Progreso: 250/35568 mutaciones analizadas.
+Progreso: 300/35568 mutaciones analizadas.
+Progreso: 350/35568 mutaciones analizadas.
+Progreso: 400/35568 mutaciones analizadas.
+Progreso: 450/35568 mutaciones analizadas.
+Progreso: 500/35568 mutaciones analizadas.
+Progreso: 550/35568 mutaciones analizadas.
+Progreso: 600/35568 mutaciones analizadas.
+Progreso: 650/35568 mutaciones analizadas.
+Progreso: 700/35568 mutaciones analizadas.
+Progreso: 750/35568 mutaciones analizadas.
+Progreso: 800/35568 mutaciones analizadas.
+Progreso: 850/35568 mutaciones analizadas.
+Progreso: 900/35568 mutaciones analizadas.
+Progreso: 950/35568 mutaciones analizadas.
+Progreso: 1000/35568 mutaciones analizadas.
+Progreso: 1050/35568 mutaciones analizadas.
+Progreso: 1100/35568 mutaciones analizadas.
+Progreso: 1150/35568 mutaciones analizadas.
+Progreso: 1200/35568 mutaciones analizadas.
+Progreso: 1250/35568 mutaciones analizadas.
+Progreso: 1300/35568 mutaciones analizadas.
+Progreso: 1350/35568 mutaciones analizadas.
+Progreso: 1400/35568 mutaciones analizadas.
+Progreso: 1450/35568 mutaciones analizadas.
+Progreso: 1500/35568 mutaciones analizadas.
+Progreso: 1550/35568 mutaciones analizadas.
+Progreso: 1600/35568 mutaciones analizadas.
+Progreso: 1650/35568 mutaciones analizadas.
+Progreso: 1700/35568 mutaciones analizadas.
+Progreso: 1750/35568 mutaciones analizadas.
+Progreso: 1800/35568 mutaciones analizadas.
+Progreso: 1850/35568 mutaciones analizadas.
+Progreso: 1900/35568 mutaciones analizadas.
+Progreso: 1950/35568 mutaciones analizadas.
+Progreso: 2000/35568 mutaciones analizadas.
+Progreso: 2050/35568 mutaciones analizadas.
+Progreso: 2100/35568 mutaciones analizadas.
+Progreso: 2150/35568 mutaciones analizadas.
+Progreso: 2200/35568 mutaciones analizadas.
+Progreso: 2250/35568 mutaciones analizadas.
+Progreso: 2300/35568 mutaciones analizadas.
+Progreso: 2350/35568 mutaciones analizadas.
+Progreso: 2400/35568 mutaciones analizadas.
+Progreso: 2450/35568 mutaciones analizadas.
+Progreso: 2500/35568 mutaciones analizadas.
+Progreso: 2550/35568 mutaciones analizadas.
+Progreso: 2600/35568 mutaciones analizadas.
+Progreso: 2650/35568 mutaciones analizadas.
+Progreso: 2700/35568 mutaciones analizadas.
+Progreso: 2750/35568 mutaciones analizadas.
+Progreso: 2800/35568 mutaciones analizadas.
+Progreso: 2850/35568 mutaciones analizadas.
+Progreso: 2900/35568 mutaciones analizadas.
+Progreso: 2950/35568 mutaciones analizadas.
+Progreso: 3000/35568 mutaciones analizadas.
+Progreso: 3050/35568 mutaciones analizadas.
+Progreso: 3100/35568 mutaciones analizadas.
+Progreso: 3150/35568 mutaciones analizadas.
+Progreso: 3200/35568 mutaciones analizadas.
+Progreso: 3250/35568 mutaciones analizadas.
+Progreso: 3300/35568 mutaciones analizadas.
+Progreso: 3350/35568 mutaciones analizadas.
+Progreso: 3400/35568 mutaciones analizadas.
+Progreso: 3450/35568 mutaciones analizadas.
+Progreso: 3500/35568 mutaciones analizadas.
+Progreso: 3550/35568 mutaciones analizadas.
+Progreso: 3600/35568 mutaciones analizadas.
+Progreso: 3650/35568 mutaciones analizadas.
+Progreso: 3700/35568 mutaciones analizadas.
+Progreso: 3750/35568 mutaciones analizadas.
+Progreso: 3800/35568 mutaciones analizadas.
+Progreso: 3850/35568 mutaciones analizadas.
+Progreso: 3900/35568 mutaciones analizadas.
+Progreso: 3950/35568 mutaciones analizadas.
+Progreso: 4000/35568 mutaciones analizadas.
+Progreso: 4050/35568 mutaciones analizadas.
+Progreso: 4100/35568 mutaciones analizadas.
+Progreso: 4150/35568 mutaciones analizadas.
+Progreso: 4200/35568 mutaciones analizadas.
+Progreso: 4250/35568 mutaciones analizadas.
+Progreso: 4300/35568 mutaciones analizadas.
+Progreso: 4350/35568 mutaciones analizadas.
+Progreso: 4400/35568 mutaciones analizadas.
+Progreso: 4450/35568 mutaciones analizadas.
+Progreso: 4500/35568 mutaciones analizadas.
+Progreso: 4550/35568 mutaciones analizadas.
+Progreso: 4600/35568 mutaciones analizadas.
+Progreso: 4650/35568 mutaciones analizadas.
+Progreso: 4700/35568 mutaciones analizadas.
+Progreso: 4750/35568 mutaciones analizadas.
+Progreso: 4800/35568 mutaciones analizadas.
+Progreso: 4850/35568 mutaciones analizadas.
+Progreso: 4900/35568 mutaciones analizadas.
+Progreso: 4950/35568 mutaciones analizadas.
+Progreso: 5000/35568 mutaciones analizadas.
+Progreso: 5050/35568 mutaciones analizadas.
+Progreso: 5100/35568 mutaciones analizadas.
+Progreso: 5150/35568 mutaciones analizadas.
+Progreso: 5200/35568 mutaciones analizadas.
+Progreso: 5250/35568 mutaciones analizadas.
+Progreso: 5300/35568 mutaciones analizadas.
+Progreso: 5350/35568 mutaciones analizadas.
+Progreso: 5400/35568 mutaciones analizadas.
+Progreso: 5450/35568 mutaciones analizadas.
+Progreso: 5500/35568 mutaciones analizadas.
+Progreso: 5550/35568 mutaciones analizadas.
+Progreso: 5600/35568 mutaciones analizadas.
+Progreso: 5650/35568 mutaciones analizadas.
+Progreso: 5700/35568 mutaciones analizadas.
+Progreso: 5750/35568 mutaciones analizadas.
+Progreso: 5800/35568 mutaciones analizadas.
+Progreso: 5850/35568 mutaciones analizadas.
+Progreso: 5900/35568 mutaciones analizadas.
+Progreso: 5950/35568 mutaciones analizadas.
+Progreso: 6000/35568 mutaciones analizadas.
+Progreso: 6050/35568 mutaciones analizadas.
+Progreso: 6100/35568 mutaciones analizadas.
+Progreso: 6150/35568 mutaciones analizadas.
+Progreso: 6200/35568 mutaciones analizadas.
+Progreso: 6250/35568 mutaciones analizadas.
+Progreso: 6300/35568 mutaciones analizadas.
+Progreso: 6350/35568 mutaciones analizadas.
+Progreso: 6400/35568 mutaciones analizadas.
+Progreso: 6450/35568 mutaciones analizadas.
+Progreso: 6500/35568 mutaciones analizadas.
+Progreso: 6550/35568 mutaciones analizadas.
+Progreso: 6600/35568 mutaciones analizadas.
+Progreso: 6650/35568 mutaciones analizadas.
+Progreso: 6700/35568 mutaciones analizadas.
+Progreso: 6750/35568 mutaciones analizadas.
+Progreso: 6800/35568 mutaciones analizadas.
+Progreso: 6850/35568 mutaciones analizadas.
+Progreso: 6900/35568 mutaciones analizadas.
+Progreso: 6950/35568 mutaciones analizadas.
+Progreso: 7000/35568 mutaciones analizadas.
+Traceback (most recent call last):
+  File "/home/juand/custom_layer_esm/SenseBERT_final/valid_cluster.py", line 918, in <module>
+    main()
+  File "/home/juand/custom_layer_esm/SenseBERT_final/valid_cluster.py", line 777, in main
+    lit_text, pmids = search_pubmed_pmc(gene, clean_id, nom, max_articles=args.max_articles)
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/juand/custom_layer_esm/SenseBERT_final/valid_cluster.py", line 582, in search_pubmed_pmc
+    r_fetch = requests.get(efetch_url, params=fetch_params, timeout=12)
+              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/juand/.conda/envs/sense-env/lib/python3.11/site-packages/requests/api.py", line 87, in get
+    return request("get", url, params=params, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/juand/.conda/envs/sense-env/lib/python3.11/site-packages/requests/api.py", line 71, in request
+    return session.request(method=method, url=url, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/juand/.conda/envs/sense-env/lib/python3.11/site-packages/requests/sessions.py", line 651, in request
+    resp = self.send(prep, **send_kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/juand/.conda/envs/sense-env/lib/python3.11/site-packages/requests/sessions.py", line 784, in send
+    r = adapter.send(request, **kwargs)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/juand/.conda/envs/sense-env/lib/python3.11/site-packages/requests/adapters.py", line 696, in send
+    resp = conn.urlopen(
+           ^^^^^^^^^^^^^
+  File "/home/juand/.conda/envs/sense-env/lib/python3.11/site-packages/urllib3/connectionpool.py", line 788, in urlopen
+    response = self._make_request(
+               ^^^^^^^^^^^^^^^^^^^
+  File "/home/juand/.conda/envs/sense-env/lib/python3.11/site-packages/urllib3/connectionpool.py", line 534, in _make_request
+    response = conn.getresponse()
+               ^^^^^^^^^^^^^^^^^^
+  File "/home/juand/.conda/envs/sense-env/lib/python3.11/site-packages/urllib3/connection.py", line 571, in getresponse
+    httplib_response = super().getresponse()
+                       ^^^^^^^^^^^^^^^^^^^^^
+  File "/home/juand/.conda/envs/sense-env/lib/python3.11/http/client.py", line 1378, in getresponse
+    response.begin()
+  File "/home/juand/.conda/envs/sense-env/lib/python3.11/http/client.py", line 318, in begin
+    version, status, reason = self._read_status()
+                              ^^^^^^^^^^^^^^^^^^^
+  File "/home/juand/.conda/envs/sense-env/lib/python3.11/http/client.py", line 279, in _read_status
+    line = str(self.fp.readline(_MAXLINE + 1), "iso-8859-1")
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/juand/.conda/envs/sense-env/lib/python3.11/socket.py", line 706, in readinto
+    return self._sock.recv_into(b)
+           ^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/juand/.conda/envs/sense-env/lib/python3.11/ssl.py", line 1311, in recv_into
+    return self.read(nbytes, buffer)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/juand/.conda/envs/sense-env/lib/python3.11/ssl.py", line 1167, in read
+    return self._sslobj.read(len, buffer)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+KeyboardInterrupt

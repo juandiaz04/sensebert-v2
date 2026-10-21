@@ -1,8 +1,12 @@
 name: sense-env
+# PyTorch is installed with pip (official CUDA wheels), NOT from the conda "pytorch"
+# channel: that channel is no longer maintained, pins an old PyTorch and forced
+# version workarounds (MKL < 2024.1, old transformers, mismatched torchvision) that
+# kept breaking each other. torchvision is not needed by this project and is
+# deliberately not installed (transformers imports it if present).
 channels:
-  - pytorch
-  - nvidia
   - conda-forge
+  - bioconda
 dependencies:
   - python=3.11
   - pip
@@ -16,9 +20,12 @@ dependencies:
   - tqdm
   - requests
   - biopython
-  - transformers
-  - pytorch
-  - pytorch-cuda=12.1
+  - mmseqs2
   - pip:
+    - --extra-index-url https://download.pytorch.org/whl/cu121
+    - torch==2.5.1
+    # compatible with torch 2.5 and with huggingface_hub < 1.0
+    - transformers>=4.44,<4.50
+    - huggingface_hub<1.0
     - fair-esm
     - bioservices

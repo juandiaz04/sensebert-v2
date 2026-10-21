@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """
 valid_binary.py
 ===========================================================================
@@ -44,9 +45,11 @@ from sklearn.metrics import (
 import matplotlib.pyplot as plt
 import seaborn as sns
 from sklearn.tree import DecisionTreeRegressor, plot_tree
-from utils_v2 import *
+from utils import *
+from constants import AA_TO_IDX, VOCAB_DOMAIN, VOCAB_PTM, VOCAB_LOCALIZATION, PROTEINS_OF_INTEREST
 
-from model_v2 import SenseBERT
+from model import SenseBERT
+from protein_graph import load_graph_store
 
 
 def val_loop():
@@ -77,8 +80,21 @@ def val_loop():
   parser.add_argument(
       '--test-size',
       type=float,
-      default=0.2,
-      help='Proportion of entries used in evaluation',
+      default=None,
+      help='Proportion of entries in the test split. Must match training; if omitted, taken from the checkpoint (or 0.2)',
+  )
+  parser.add_argument(
+      '--valid-size',
+      type=float,
+      default=None,
+      help='Proportion of entries in the validation split. Must match training; if omitted, taken from the checkpoint (or 0.1)',
+  )
+  parser.add_argument(
+      '--proteins-of-interest',
+      nargs='+',
+      default=None,
+      help='Proteins always held out in test. Must match training; if omitted, taken from the checkpoint '
+           '(or constants.PROTEINS_OF_INTEREST)',
   )
   parser.add_argument(
       '-w',
@@ -87,11 +103,23 @@ def val_loop():
       default=None,
       help='Path to the model checkpoint (.pth). If None, defaults to output_path/weights/best_model.pth',
   )
+  parser.add_argument(
+      '--min-seq-id',
+      type=float,
+      default=None,
+      help='Minimum sequence identity (0-1) for grouping homologous proteins on the same side of the split. '
+           'Must match training to reproduce its split; if omitted, taken from the checkpoint (or 0.3 = 30%%)',
+  )
+  parser.add_argument(
+      '--graphs',
+      type=str,
+      default=None,
+      help='Residue graph store directory (compute_protein_graph.py); required if the checkpoint was trained with it',
+  )
 
   args = parser.parse_args()
   input_path = args.input
   device = torch.device(args.device)
-  test_size = args.test_size
 
   output_path = args.output
 
@@ -119,15 +147,35 @@ def val_loop():
   # Manejo robusto de si el .pth es un dict compuesto o solo el state_dict
   if isinstance(checkpoint, dict) and 'state_dict' in checkpoint:
     state_dict = checkpoint['state_dict']
-    metadata = checkpoint.get('metadata', {})
+    trained_meta = checkpoint
   else:
     state_dict = checkpoint
-    metadata = {}
+    trained_meta = {}
 
-  # Extraer mappings del metadata si existen
-  loc_mapping_saved = metadata.get('loc_mapping', None)
-  domain_mapping_saved = metadata.get('domain_mapping', None)
-  ptm_mapping_saved = metadata.get('ptm_mapping', None)
+  # The split is only reproducible with exactly the split parameters used in training:
+  # taken from the checkpoint unless given explicitly (then warn if they differ)
+  def split_param(name, given, default):
+    trained = trained_meta.get(name)
+    if given is None:
+      return trained if trained is not None else default
+    if trained is not None and trained != given:
+      print(f'⚠️ --{name.replace("_", "-")} {given} differs from the {trained} used in training: '
+            'the splits will not match the training ones (possible leakage).')
+    return given
+
+  min_seq_id = split_param('min_seq_id', args.min_seq_id, 0.3)
+  test_size = split_param('test_size', args.test_size, 0.2)
+  valid_size = split_param('valid_size', args.valid_size, 0.1)
+  proteins_of_interest = split_param('proteins_of_interest', args.proteins_of_interest, list(PROTEINS_OF_INTEREST))
+  print(f'Split: test {test_size}, valid {valid_size}, homology grouping at {min_seq_id * 100:.0f}% identity, '
+        f'held-out proteins {proteins_of_interest}')
+
+  # Residue graph: needed exactly when the checkpoint has a graph encoder
+  uses_graph = any(k.startswith('graph_encoder.') for k in state_dict)
+  if uses_graph and not args.graphs:
+    print('Error: this checkpoint was trained with the residue graph -- pass --graphs <graph store directory>')
+    sys.exit(1)
+  graph_store = load_graph_store(args.graphs) if uses_graph else None
 
   # Load the dataset
   try:
@@ -136,91 +184,44 @@ def val_loop():
     print(f'Missing or corrupted Pickle file. Error: {e}')
     sys.exit(1)
 
-  columnas_con_nulos = [
-      'Nearest_PTM',
-      'Domain_Affected',
-      'Localization_Affected',
-  ]
-  df[columnas_con_nulos] = df[columnas_con_nulos].fillna('Unknown')
-  df['Distance_to_Nearest_PTM'] = pd.to_numeric(
-      df['Distance_to_Nearest_PTM'], errors='coerce'
-  )
-  df = df.dropna()
+  # Exactly the same null handling as train.py: required both for the same feature
+  # conventions (NaN/inf kept for PTM distances and 3D features, flagged in
+  # SenseBERT.forward) and for the split search to see the same rows -> same split.
+  df = clean_null_values(df)
 
-  ## Vocab definition
-  vocab_domain = [
-      'Catalytic',
-      'Nucleic Acid Binding',
-      'Protein Binding',
-      'Small Molecule Binding',
-      'Structural Architecture',
-      'Transmembrane Transporter',
-      'Signaling Regulation',
-      'Immune Defense',
-      'Alpha helix',
-      'Beta strand',
-      'Disordered',
-      'Unknown',
-  ]
-  vocab_ptm = [
-      'O-Glycosylation',
-      'N-Glycosylation',
-      'Phosphorylation',
-      'Ubiquitination',
-      'Acetylation',
-      'Methylation',
-      'Sumoylation',
-      'Palmitoylation',
-      'Disulfide bond',
-      'Proteolytic cleavage',
-      'Unknown',
-  ]
-  vocab_localization = [
-      'Intracellular',
-      'Transmembrane',
-      'Extracellular',
-      'Mitochondria',
-      'Cytosolic',
-      'Nucleus',
-      'Ribosomal',
-      'Unknown',
-  ]
-
-  ## Mapping
+  ## Mapping (vocabularies and term indices are defined once in constants.py)
   df['Domain_Affected'] = assign_keyword(
-      df, vocab_domain, 'Domain_Affected', device
+      df, VOCAB_DOMAIN, 'Domain_Affected', device
   )
-  df['Nearest_PTM'] = assign_keyword(df, vocab_ptm, 'Nearest_PTM', device)
+  df['Nearest_PTM'] = assign_keyword(df, VOCAB_PTM, 'Nearest_PTM', device)
   df['Localization_Affected'] = assign_keyword(
-      df, vocab_localization, 'Localization_Affected', device
+      df, VOCAB_LOCALIZATION, 'Localization_Affected', device
   )
 
-  # Create dataset splits
+  # Create dataset splits (same train / valid / test as training)
   (
       train_df,
+      valid_df,
       test_df,
       train_loader,
+      valid_loader,
       test_loader,
       vocab_size,
       loc_mapping,
       domain_mapping,
       ptm_mapping,
-  ) = create_balanced_dataset(df, test_size=test_size)
-
-  # Priorizar los mappings guardados en el checkpoint para asegurar coherencia exacta
-  if loc_mapping_saved is not None:
-    loc_mapping = loc_mapping_saved
-  if domain_mapping_saved is not None:
-    domain_mapping = domain_mapping_saved
-  if ptm_mapping_saved is not None:
-    ptm_mapping = ptm_mapping_saved
+  ) = create_balanced_dataset(
+      df, test_size=test_size, valid_size=valid_size, min_seq_id=min_seq_id,
+      graph_store=graph_store, proteins_of_interest=proteins_of_interest,
+  )
 
   # =========================================================================
   # 2. INSTANCIACIÓN DEL MODELO Y CARGA DE PESOS
   # =========================================================================
   esm_dim = len(df['esm_embedding'].iloc[0])
+  # Graph input stats come from the checkpoint's buffers via load_state_dict
   model = SenseBERT(
-      esm_dim=esm_dim, total_vocab_size=vocab_size, use_blosum_init=False
+      esm_dim=esm_dim, total_vocab_size=vocab_size, use_blosum_init=False, use_graph=uses_graph
   )
   model.load_state_dict(state_dict)
   model.to(device)
@@ -232,17 +233,6 @@ def val_loop():
   weight = num_benign / num_pathogenic if num_pathogenic > 0 else 1.0
   class_weights = torch.tensor([weight]).to(device)
   criterion = nn.BCEWithLogitsLoss(pos_weight=class_weights)
-
-  # Patch to avoid NaNs
-  for loader in [train_loader, test_loader]:
-    loader.dataset.distance_to_ptm = torch.nan_to_num(
-        loader.dataset.distance_to_ptm, nan=999.0, posinf=999.0, neginf=0.0
-    )
-    loader.dataset.distance_to_ptm = torch.where(
-        loader.dataset.distance_to_ptm > 999,
-        torch.tensor(999.0, dtype=loader.dataset.distance_to_ptm.dtype),
-        loader.dataset.distance_to_ptm,
-    )
 
   # =========================================================================
   # 3. EVALUACIÓN Y CÁLCULO DE MÉTRICAS
@@ -277,6 +267,7 @@ def val_loop():
           tot_predic,
           labels=[0, 1],
           target_names=['Benign', 'Pathogenic'],
+          digits=4
       )
   )
 
@@ -327,45 +318,23 @@ def val_loop():
   # =========================================================================
   # 4. EXPLICABILIDAD DE LA CAPA DE CONCEPTOS
   # =========================================================================
-  AA_TO_IDX = {
-      'A': 0,
-      'R': 1,
-      'N': 2,
-      'D': 3,
-      'C': 4,
-      'Q': 5,
-      'E': 6,
-      'G': 7,
-      'H': 8,
-      'I': 9,
-      'L': 10,
-      'K': 11,
-      'M': 12,
-      'F': 13,
-      'P': 14,
-      'S': 15,
-      'T': 16,
-      'W': 17,
-      'Y': 18,
-      'V': 19,
-      'X': 20,
-  }
+ # Invertir el mapeo para tener los nombres de texto en el árbol
+  inv_domain = {v: k for k, v in domain_mapping.items()}
+  inv_ptm = {v: k for k, v in ptm_mapping.items()}
+  inv_loc = {v: k for k, v in loc_mapping.items()}
 
   df_readable = pd.DataFrame()
-  df_readable['Domain'] = test_df['Domain_Affected'].map(domain_mapping)
-  df_readable['PTM'] = test_df['Nearest_PTM'].map(ptm_mapping)
-  df_readable['Localization'] = test_df['Localization_Affected'].map(
-      loc_mapping
-  )
-  df_readable['WT'] = test_df['Nomenclature'].apply(
-      lambda x: AA_TO_IDX.get(x[0], 20)
-  )
-  df_readable['Mut'] = test_df['Nomenclature'].apply(
-      lambda x: AA_TO_IDX.get(x[-1], 20)
-  )
+  df_readable['Domain'] = test_df['Domain_Affected'].map(domain_mapping).map(inv_domain).astype(str)
+  df_readable['PTM'] = test_df['Nearest_PTM'].map(ptm_mapping).map(inv_ptm).astype(str)
+  df_readable['Localization'] = test_df['Localization_Affected'].map(loc_mapping).map(inv_loc).astype(str)
+  df_readable['WT'] = test_df['Nomenclature'].apply(lambda x: AA_TO_IDX.get(x[0], 20))
+  df_readable['Mut'] = test_df['Nomenclature'].apply(lambda x: AA_TO_IDX.get(x[-1], 20))
 
-  df_dummies = pd.get_dummies(df_readable, prefix=['Domain', 'PTM', 'Loc'])
-
+  df_dummies = pd.get_dummies(
+    df_readable,
+    columns=['Domain', 'PTM', 'Localization'],
+    prefix=['Domain', 'PTM', 'Loc']
+  )
   X_test_base = test_df[
       ['esm_score', 'Distance_to_Nearest_PTM']
   ].reset_index(drop=True)
@@ -400,6 +369,42 @@ def val_loop():
         f'Decision tree saved to: {output_path}/explainability/tree_neuron_{i}.pdf'
     )
 
+  # (Outside the per-neuron loop: previously indented inside it, so the full-dataset
+  # inference and export below ran once per concept neuron.)
+  print(">>> Evaluando y guardando predicciones para el dataset completo...")
+
+  # 1. Crear un DataLoader secuencial con todas las variantes (sin shuffle)
+  full_loader = torch.utils.data.DataLoader(
+      torch.utils.data.ConcatDataset([train_loader.dataset, valid_loader.dataset, test_loader.dataset]),
+      batch_size=test_loader.batch_size,
+      shuffle=False
+  )
+
+  # 2. Inferencia global
+  full_labels, full_preds, _, full_probs, full_concepts = evaluate_model(
+      model, full_loader, criterion, device
+  )
+
+  # 3. Concatenar los DataFrames en el mismo orden del DataLoader
+  df_evaluated = pd.concat([train_df, valid_df, test_df], ignore_index=True)
+
+  # 4. Asignar las columnas de salida
+  df_evaluated['sensebert_score'] = full_probs
+  df_evaluated['sensebert_pred'] = full_preds
+  df_evaluated['vector_conceptos'] = list(full_concepts)
+
+  # Indicar qué partición correspondió a cada variante (las métricas y el clustering
+  # que se reporten deben usar solo split == 'test')
+  df_evaluated['split'] = ['train'] * len(train_df) + ['valid'] * len(valid_df) + ['test'] * len(test_df)
+
+  # 5. Exportar a disco en CSV y PKL
+  results_csv = os.path.join(output_path, "all_predictions_scores.csv")
+  results_pkl = os.path.join(output_path, "all_predictions_scores.pkl")
+
+  df_evaluated.to_csv(results_csv, index=False)
+  df_evaluated.to_pickle(results_pkl)
+
+  print(f"Predicciones guardadas exitosamente en:\n  - {results_csv}\n  - {results_pkl}")
 
 if __name__ == '__main__':
   val_loop()

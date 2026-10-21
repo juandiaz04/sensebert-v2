@@ -2,560 +2,916 @@
 """
 valid_cluster.py
 ===========================================================================
-Pipeline for the validation of clustering predictions using bibliographical data.
-This script performs rsID resolution, PubMed/PMC querying, full-text validation,
-three-model zero-shot soft voting, and proximity-based score interpolation.
-
-Usage:
-```bash
-    python valid_cluster.py --input <input_file> \
-                            --keywords <keywords_file> \
-                            --gene <gene_symbol> \
-                            --gene-synonyms <synonym1> <synonym2> ... \
-                            --output-dir <output_directory> \
-                            [--ncbi-api-key <API_KEY>] \
-                            [--device <cuda|cpu>] \
-                            [--max-workers <num_threads>]
-```
-
-Example:
-```bash
-    python valid_cluster.py --input cluster_scores_FSHR_HUMAN.xlsx \
-                            --keywords keywords.xlsx \
-                            --gene FSHR \
-                            --gene-synonyms "FSHR" "follicle-stimulating hormone receptor" "FSH receptor" \
-                            --output-dir ./results \
-                            --ncbi-api-key <YOUR_KEY>
-```
-
-Author: Juan Díaz Lara, Alejandro Rodríguez González, Ernestina Menasalvas Ruiz, Paloma Tejera Nevado
-Contact: juan.diaz.lara@alumnos.upm.es
-Groups: Medical Data Analytics Laboratory (MEDAL), Universidad Politécnica de Madrid (UPM)
-License: MIT License
-Version: 1.0
-Maintainer: Juan Díaz Lara
+Pipeline para la validación funcional de clusters de SenseBERT:
+1. Búsqueda en PubMed/PMC para separar mutaciones descritas vs. no descritas.
+   Solo se consideran ground truth las mutaciones con evidencia ROBUSTA en
+   UniProt (códigos ECO experimentales con curación manual, ver ROBUST_ECO_CODES),
+   tanto variantes naturales como mutagénesis dirigida.
+2. Soft voting con ensamble de 3 LLMs para determinar el fenotipo experimental
+   (solo sobre mutaciones con evidencia robusta).
+   Si no hay suficiente certeza o la evidencia es ambigua, se marca como NO descrita.
+3. Imputación de fenotipo en mutaciones no descritas mediante k-NN en el espacio
+   de conceptos normalizado (L2), usando exclusivamente semillas biológicamente funcionales.
+4. Exportación de tablas de contingencia consolidadas y métricas ARI/NMI.
 """
 
-import argparse
-import ast
 import os
 import re
 import sys
-import threading
+import ast
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from xml.etree import ElementTree as ET
-
-import numpy as np
+import argparse
+import xml.etree.ElementTree as ET
+from pathlib import Path
 import pandas as pd
+import numpy as np
 import requests
+from sklearn.preprocessing import normalize
+from sklearn.neighbors import NearestNeighbors
+from sklearn.metrics import adjusted_rand_score, normalized_mutual_info_score
+from sklearn.preprocessing import StandardScaler
+from constants import aa1_to_3, aa3_to_1
+
+# Desactivar restricciones de serialización de torch.load
+import transformers.modeling_utils as hf_mu
+hf_mu.check_torch_load_is_safe = lambda: None
+
 from transformers import pipeline
 
-# ============================================================
-# CONSTANTS & MAPPINGS
-# ============================================================
-AA_3_LETTERS = {
-    'A': 'Ala', 'R': 'Arg', 'N': 'Asn', 'D': 'Asp', 'C': 'Cys',
-    'Q': 'Gln', 'E': 'Glu', 'G': 'Gly', 'H': 'His', 'I': 'Ile',
-    'L': 'Leu', 'K': 'Lys', 'M': 'Met', 'F': 'Phe', 'P': 'Pro',
-    'S': 'Ser', 'T': 'Thr', 'W': 'Trp', 'Y': 'Tyr', 'V': 'Val',
+
+# =============================================================================
+# TAXONOMÍA FUNCIONAL Y DICCIONARIO DE KEYWORDS
+# =============================================================================
+TAXONOMY_KEYWORDS = {
+    "promiscous_activation": [
+        "activating mutation", "constitutively activating mutation", "constitutively active mutant",
+        "constitutive activity", "gain-of-function", "autonomous signaling", "fsh-independent",
+        "promiscuous activation", "promiscuous glycoprotein hormone receptor activation",
+        "cross-reactivity to hcg", "cross-reactivity to tsh", "increased basal camp",
+        "enhanced signal transduction", "altered agonist-stimulated desensitization and internalization",
+        "gain of function", "gof", "constitutive activation", "constitutively active",
+        "hyperactive", "hyperactivation", "overactive", "increased basal activity",
+        "ligand-independent activation", "spontaneous activation", "hypersensitive",
+        "increased signaling", "enhanced activity"
+    ],
+    "signaling_failure": [
+        "inactivating mutation", "loss-of-function", "signaling failure", "hypoactivation",
+        "impaired signal transduction", "attenuated signal transduction", "completely inactive",
+        "no response to fsh", "reduced cell surface expression", "intracellular sequestration",
+        "impaired targeting to the cell membrane", "does not bind fsh", "abolish camp response",
+        "impaired camp/pka signaling", "blockade of follicular maturation", "ovarian failure",
+        "primary amenorrhea", "hypergonadotrophic ovarian failure", "infertility",
+        "loss of function", "lof", "inactivating", "inactive", "impaired signaling",
+        "impaired signalling", "defective signaling", "abolished signaling", "abolished signalling",
+        "abolished response", "no response", "lack of response", "failure to signal",
+        "reduced activity", "decreased activity", "non-functional", "nonfunctional",
+        "null mutation", "dominant negative", "unresponsiveness", "receptor dead"
+    ],
+    "structural_pathogenic": [
+        "mutant receptor", "structural change", "conformational change", "altered intracellular folding",
+        "loss of interhelical connectivity", "weakened interhelical locks", "trafficking-defective",
+        "defective membrane expression", "intracellularly sequestered", "plasma membrane expression reduced",
+        "receptor in the inactive state", "structural disruptions", "pathogenic variant",
+        "disease-causing variant", "pathogenic", "deleterious", "disease-causing", "misfolding",
+        "misfolded", "destabilizing", "destabilising", "protein destabilization",
+        "structurally unstable", "trafficking defective", "defective trafficking",
+        "retained in er", "intracellular retention", "abnormal folding", "impaired expression"
+    ],
+    "structural_benign": [
+        "wild-type", "no detectable effect", "similar to wild-type", "comparable to wild-type",
+        "normal signaling", "preserved receptor expression", "retains response to fsh",
+        "no effect on basal camp response", "no effect on cell surface expression",
+        "allelic variant", "benign variant", "polymorphic variant", "nonpathogenic variant",
+        "benign", "tolerated", "neutral variant", "neutral", "polymorphism",
+        "naturally occurring polymorphism", "wild-type like", "wild type like", "wt-like",
+        "normal activity", "no effect", "harmless", "non-pathogenic"
+    ],
+    "unknown": [
+        "novel mutation", "unidentified mutation", "previously unreported mutation",
+        "unknown functional consequences", "no functional studies",
+        "functional effect not determined", "effect not established", "role unclear",
+        "phenotype not known", "not yet clear", "rare variant", "variant of uncertain significance",
+        "vus", "unclear effect", "ambiguous effect", "unclassified variant"
+    ]
 }
 
+# Clases funcionales contrastadas que actuarán como semillas (seeds) para el k-NN
+SEED_CLASSES = [
+    "promiscous_activation",
+    "signaling_failure",
+    "structural_pathogenic",
+    "structural_benign"
+]
 
-# ============================================================
-# UTILITIES & RATE LIMITING
-# ============================================================
-class RateLimiter:
-    """Thread-safe token-bucket rate limiter."""
-    def __init__(self, max_calls_per_second):
-        self.interval = 1.0 / max(float(max_calls_per_second), 0.1)
-        self.lock = threading.Lock()
-        self.last_call = 0.0
+# Descripciones de las clases funcionales para el LLM (zero-shot classification)
+CANDIDATE_LABELS = [
+    "promiscuous activation or constitutive signaling",
+    "signaling failure or loss of functional response",
+    "structural pathogenic disruption or destabilizing misfolding",
+    "structural benign variant with wild-type behavior"
+]
 
-    def wait(self):
-        with self.lock:
-            now = time.time()
-            elapsed = now - self.last_call
-            sleep_time = self.interval - elapsed
-            if sleep_time > 0:
-                time.sleep(sleep_time)
-            self.last_call = time.time()
+# Diccionario de mapeo entre clases y descripciones
+LABEL_TO_CLASS = {
+    "promiscuous activation or constitutive signaling": "promiscous_activation",
+    "signaling failure or loss of functional response": "signaling_failure",
+    "structural pathogenic disruption or destabilizing misfolding": "structural_pathogenic",
+    "structural benign variant with wild-type behavior": "structural_benign"
+}
 
+# Diccionario bidireccional / mapeos estándar de GPCRs
+GENE_TO_UNIPROT = {
+    "FSHR": "P23945",
+    "ADRB2": "P07550",
+    "TSHR": "P16473"
+}
 
-def unique_list(seq):
-    """Preserves order while eliminating duplicates."""
-    return list(dict.fromkeys(seq))
+UNIPROT_TO_GENE = {v: k for k, v in GENE_TO_UNIPROT.items()}
 
+# Códigos ECO (Evidence & Conclusion Ontology) considerados evidencia robusta:
+# evidencia experimental revisada manualmente por curadores. Se calculan en
+# main() desde eco.obo como los términos que descienden (is_a) a la vez de
+# ECO_EXPERIMENTAL_ROOT y de ECO_MANUAL_ROOT. Quedan fuera, entre otros,
+# ECO:0000313 (imported information used in automatic assertion, p.ej.
+# importaciones automáticas de ClinVar/estudios a gran escala), ECO:0000250
+# (similitud de secuencia), ECO:0000303 (author statement) y ECO:0000305
+# (inferencia del curador).
+ECO_OBO_URL = "http://purl.obolibrary.org/obo/eco.obo"
+ECO_EXPERIMENTAL_ROOT = "ECO:0000006"  # experimental evidence
+ECO_MANUAL_ROOT = "ECO:0000352"        # evidence used in manual assertion
 
-def parse_mutation(mutation_str):
-    """Parses single-letter mutation like 'R573C' into ('R', 573, 'C')."""
-    m = re.match(r'^([A-Za-z])\s*(\d+)\s*([A-Za-z])$', str(mutation_str).strip())
-    if not m:
-        return None, None, None
-    return m.group(1).upper(), int(m.group(2)), m.group(3).upper()
+# Lista fija de respaldo si no se puede descargar/leer eco.obo.
+ROBUST_ECO_CODES_FALLBACK = {
+    "ECO:0000269",  # experimental evidence used in manual assertion
+    "ECO:0000314",  # direct assay evidence used in manual assertion
+    "ECO:0000315",  # mutant phenotype evidence used in manual assertion
+    "ECO:0000316",  # genetic interaction evidence used in manual assertion
+    "ECO:0000353",  # physical interaction evidence used in manual assertion
+}
 
+# Conjunto activo; main() lo sustituye por el derivado de la ontología.
+ROBUST_ECO_CODES = set(ROBUST_ECO_CODES_FALLBACK)
 
-def generate_nomenclature_variants(aa_orig, pos, aa_new):
-    """Generates standard biochemical naming variants for literature queries."""
-    variants = [f"{aa_orig}{pos}{aa_new}"]
-    three_orig = AA_3_LETTERS.get(aa_orig)
-    three_new = AA_3_LETTERS.get(aa_new)
-    if three_orig and three_new:
-        variants.extend([
-            f"{three_orig}{pos}{three_new}",
-            f"p.{three_orig}{pos}{three_new}",
-            f"{three_orig.lower()}{pos}-to-{three_new.lower()}",
-            f"{three_orig}{pos}->{three_new}"
-        ])
-    return unique_list(variants)
+# Alias/sinónimos del nombre del receptor. Ampliar la query con estos nombres
+# (en vez de usar solo el símbolo del gen) aumenta mucho el recall, porque
+# muchos artículos se refieren al receptor por su nombre completo y no por
+# el símbolo HGNC.
+GENE_ALIASES = {
+    "FSHR": ["FSHR", "FSH receptor", "follicle-stimulating hormone receptor", "follitropin receptor"],
+    "ADRB2": ["ADRB2", "beta-2 adrenergic receptor", "beta2-adrenergic receptor", "beta 2 adrenoceptor", "beta-2 adrenoceptor"],
+    "TSHR": ["TSHR", "TSH receptor", "thyroid-stimulating hormone receptor", "thyrotropin receptor"]
+}
 
+GENE_CACHE = {}
 
-def load_input_table(file_path):
-    """Loads CSV, XLSX, or XLS files."""
-    ext = os.path.splitext(file_path)[1].lower()
-    if ext in (".xlsx", ".xls"):
-        return pd.read_excel(file_path)
-    return pd.read_csv(file_path)
-
-
-# ============================================================
-# STAGE 1: ENSEMBL VEP BATCH rsID SEARCH
-# ============================================================
-def get_ensembl_canonical_protein(gene_name):
-    """Retrieves ENSP canonical translation ID from Ensembl REST API."""
-    url = f"https://rest.ensembl.org/lookup/symbol/homo_sapiens/{gene_name}?expand=1"
-    headers = {"Content-Type": "application/json"}
-    try:
-        res = requests.get(url, headers=headers, timeout=15)
-        if not res.ok:
-            return None
-        data = res.json()
-        transcripts = data.get('Transcript', [])
-        for tx in transcripts:
-            if tx.get('is_canonical') == 1 and tx.get('Translation'):
-                return tx['Translation']['id']
-        for tx in transcripts:
-            if tx.get('Translation'):
-                return tx['Translation']['id']
-    except requests.exceptions.RequestException as e:
-        print(f"  [Ensembl] Connection error resolving protein for '{gene_name}': {e}")
-    return None
+# Ventana mínima entre llamadas a NCBI E-utilities sin API key (límite: 3 req/s).
+NCBI_MIN_INTERVAL = 0.34
+_last_ncbi_call = [0.0]
 
 
-def fetch_rsids_ensembl_batch(protein_id, mutation_tuples, rate_limiter, batch_size=200):
-    """Queries Ensembl VEP via batched POST requests to map mutations to rsIDs."""
-    results = {}
-    if not protein_id:
-        return results
+def _ncbi_throttle():
+    elapsed = time.monotonic() - _last_ncbi_call[0]
+    if elapsed < NCBI_MIN_INTERVAL:
+        time.sleep(NCBI_MIN_INTERVAL - elapsed)
+    _last_ncbi_call[0] = time.monotonic()
 
-    hgvs_to_mut = {}
-    for aa_orig, pos, aa_new in mutation_tuples:
-        if not aa_orig or aa_orig not in AA_3_LETTERS or aa_new not in AA_3_LETTERS:
-            continue
-        hgvsp = f"{protein_id}:p.{AA_3_LETTERS[aa_orig]}{pos}{AA_3_LETTERS[aa_new]}"
-        hgvs_to_mut[hgvsp] = (aa_orig, pos, aa_new)
 
-    hgvs_keys = list(hgvs_to_mut.keys())
-    if not hgvs_keys:
-        return results
-
-    url = "https://rest.ensembl.org/vep/human/hgvs"
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
-
-    for i in range(0, len(hgvs_keys), batch_size):
-        batch = hgvs_keys[i:i + batch_size]
-        for attempt in range(3):
-            rate_limiter.wait()
+# =============================================================================
+# UTILIDADES VECTORIALES Y BIOLÓGICAS
+# =============================================================================
+def parse_vector(val):
+    if isinstance(val, (list, np.ndarray)):
+        return np.array(val, dtype=np.float32)
+    if isinstance(val, str):
+        val = val.strip()
+        if val.startswith('[') and val.endswith(']'):
             try:
-                res = requests.post(url, headers=headers, json={"hgvs_notations": batch}, timeout=30)
-                if res.ok:
-                    data = res.json()
-                    for entry in data:
-                        input_key = entry.get("input")
-                        if input_key not in hgvs_to_mut:
-                            continue
-                        found_rsid = None
-                        for var in entry.get("colocated_variants", []):
-                            var_id = var.get("id", "")
-                            if var_id.startswith("rs"):
-                                found_rsid = var_id
-                                break
-                        results[hgvs_to_mut[input_key]] = found_rsid
-                    break
-                elif res.status_code == 429:
-                    time.sleep(2 * (attempt + 1))
-            except requests.exceptions.RequestException:
-                break
-    return results
+                return np.array(ast.literal_eval(val), dtype=np.float32)
+            except Exception:
+                return np.fromstring(val.strip('[]'), sep=',', dtype=np.float32)
+        return np.fromstring(val, sep=',', dtype=np.float32)
+    raise ValueError(f"Formato no reconocido para vector: {type(val)}")
 
 
-# ============================================================
-# STAGE 2: PUBMED RETRIEVAL (ESEARCH & EFETCH)
-# ============================================================
-def build_esearch_query(mutation_raw, rsid, gene_synonyms):
-    gene_terms = " OR ".join([f'"{g}"[tiab]' for g in gene_synonyms])
-    aa_orig, pos, aa_new = parse_mutation(mutation_raw)
-    variants = generate_nomenclature_variants(aa_orig, pos, aa_new) if aa_orig else [str(mutation_raw).strip()]
+def get_gene_from_uniprot_api(protein_id: str) -> str:
+    clean_id = str(protein_id).split('-')[0].strip()
+    if clean_id in GENE_CACHE:
+        return GENE_CACHE[clean_id]
 
-    terms = [f'"{v}"[tiab]' for v in variants]
-    if rsid:
-        terms.append(f'"{rsid}"[tiab]')
-    return f"({gene_terms}) AND ({' OR '.join(terms)})"
+    url = f"https://rest.uniprot.org/uniprotkb/{clean_id}.json"
+    try:
+        r = requests.get(url, timeout=3.0)
+        if r.ok:
+            data = r.json()
+            genes = data.get("genes", [])
+            if genes and "geneName" in genes[0]:
+                gene_symbol = genes[0]["geneName"]["value"]
+                GENE_CACHE[clean_id] = gene_symbol
+                return gene_symbol
+    except Exception:
+        pass
 
+    GENE_CACHE[clean_id] = clean_id
+    return clean_id
 
-def query_pubmed_esearch(query, rate_limiter, api_key=None, retmax=200):
-    url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
-    params = {'db': 'pubmed', 'term': query, 'retmode': 'xml', 'retmax': retmax}
-    if api_key:
-        params['api_key'] = api_key
+def resolve_gene_and_accession(row: pd.Series, file_input: str) -> tuple:
+    # 1. Intentar obtener el símbolo del gen de las columnas
+    gene = None
 
-    for attempt in range(5):
-        rate_limiter.wait()
+    # 2. Intentar obtener el ID / Accession
+    raw_id = str(row.get("UniProtID", Path(file_input).stem.split("_")[0])).split("-")[0].strip()
+
+    # Si raw_id ya es un símbolo de gen conocido (ej. "ADRB2")
+    if raw_id.upper() in GENE_TO_UNIPROT:
+        gene = raw_id.upper()
+        accession = GENE_TO_UNIPROT[gene]
+        return gene, accession
+
+    # Si raw_id es un accession conocido de UniProt (ej. "P07550")
+    if raw_id in UNIPROT_TO_GENE:
+        accession = raw_id
+        gene = UNIPROT_TO_GENE[accession] if not gene else gene
+        return gene, accession
+
+    # Si tenemos el gen pero no el accession, consultarlo en UniProt
+    if gene and not raw_id.startswith("P"):
+        url = f"https://rest.uniprot.org/uniprotkb/search?query=gene:{gene}+AND+organism_id:9606+AND+reviewed:true&fields=accession&format=json&size=1"
         try:
-            res = requests.get(url, params=params, timeout=30)
-            if res.status_code == 200:
-                return re.findall(r'<Id>(\d+)</Id>', res.text)
-            elif res.status_code == 429:
-                time.sleep(2 ** attempt)
-        except requests.exceptions.RequestException:
+            r = requests.get(url, timeout=3.0)
+            if r.ok:
+                results = r.json().get("results", [])
+                if results:
+                    accession = results[0]["primaryAccession"]
+                    return gene, accession
+        except Exception:
             pass
+        return gene, raw_id
+
+    # Fallback: consultar el raw_id como accession directo
+    resolved_gene = get_gene_from_uniprot_api(raw_id)
+    return resolved_gene, raw_id
+
+def get_mutation_synonyms(mutation: str) -> list:
+    """
+    Genera las variantes de nomenclatura más habituales en literatura para
+    una mutación dada, cubriendo notación de 1 letra, 3 letras y HGVS (p.).
+    A diferencia de la versión anterior, nunca descarta la mutación si no
+    matchea el patrón estricto de sustitución simple: siempre devuelve al
+    menos la mutación original y una variante con prefijo "p.".
+    """
+    syns = {mutation}
+
+    # Sustitución simple en notación de 1 letra, p.ej. "A123V"
+    m1 = re.match(r'^([A-Za-z])(\d+)([A-Za-z])$', mutation)
+    # Sustitución simple en notación de 3 letras, p.ej. "Ala123Val"
+    m3 = re.match(r'^([A-Za-z]{3})(\d+)([A-Za-z]{3})$', mutation)
+    # Notación HGVS ya presente, p.ej. "p.A123V" o "p.Ala123Val"
+    mhgvs = re.match(r'^p\.\(?([A-Za-z]{1,3})(\d+)([A-Za-z]{1,3})\)?$', mutation, re.IGNORECASE)
+
+    wt = pos = mut = None
+    if m1:
+        wt, pos, mut = m1.group(1).upper(), m1.group(2), m1.group(3).upper()
+    elif m3:
+        wt3_raw, pos, mut3_raw = m3.groups()
+        wt = aa3_to_1(wt3_raw)
+        mut = aa3_to_1(mut3_raw)
+    elif mhgvs:
+        wt_raw, pos, mut_raw = mhgvs.groups()
+        wt = wt_raw.upper() if len(wt_raw) == 1 else aa3_to_1(wt_raw)
+        mut = mut_raw.upper() if len(mut_raw) == 1 else aa3_to_1(mut_raw)
+
+    if wt and mut and pos:
+        # .capitalize() here preserves the literature/HGVS mixed-case convention
+        # ("Ala123Val") these search-synonym strings need, independent of
+        # constants.py's own canonical uppercase storage ("ALA").
+        wt3 = (aa1_to_3(wt) or wt).capitalize()
+        mut3 = (aa1_to_3(mut) or mut).capitalize()
+        syns.update([
+            f"{wt}{pos}{mut}",
+            f"{wt3}{pos}{mut3}",
+            f"{wt}{pos}->{mut}",
+            f"{wt}->{mut}{pos}",
+            f"{wt3}-{pos}-{mut3}",
+            f"p.{wt}{pos}{mut}",
+            f"p.{wt3}{pos}{mut3}",
+            f"p.({wt3}{pos}{mut3})",
+        ])
+    else:
+        # No se pudo parsear (deleción, inserción, frameshift, etc.):
+        # al menos probamos con y sin el prefijo HGVS "p."
+        syns.add(f"p.{mutation}")
+        syns.add(mutation.replace("p.", "").replace("(", "").replace(")", ""))
+
+    return [s for s in syns if s]
+
+def load_robust_eco_codes(obo_path: str) -> set:
+    """
+    Devuelve los códigos ECO que descienden (cierre transitivo de is_a) a la
+    vez de ECO_EXPERIMENTAL_ROOT y ECO_MANUAL_ROOT. La versión publicada de
+    eco.obo ya incluye los is_a inferidos por el razonador, así que basta con
+    recorrer is_a. Si el archivo no existe se descarga; si algo falla se usa
+    la lista fija ROBUST_ECO_CODES_FALLBACK.
+    """
+    path = Path(obo_path)
+    try:
+        if not path.exists():
+            print(f"Descargando ECO desde {ECO_OBO_URL} -> {path}")
+            r = requests.get(ECO_OBO_URL, timeout=60)
+            r.raise_for_status()
+            path.write_bytes(r.content)
+
+        parents = {}
+        obsolete = set()
+        term_id = None
+        in_term = False
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("["):
+                    term_id = None
+                    in_term = line == "[Term]"
+                elif in_term and line.startswith("id: "):
+                    term_id = line[4:].strip()
+                    parents.setdefault(term_id, set())
+                elif term_id and line.startswith("is_a: "):
+                    # "is_a: ECO:0000352 {is_inferred="true"} ! evidence used in ..."
+                    parents[term_id].add(line[6:].split()[0])
+                elif term_id and line == "is_obsolete: true":
+                    obsolete.add(term_id)
+
+        ancestor_cache = {}
+
+        def ancestors(t):
+            if t not in ancestor_cache:
+                ancestor_cache[t] = set()  # protege frente a ciclos
+                acc = set()
+                for p in parents.get(t, ()):
+                    acc.add(p)
+                    acc |= ancestors(p)
+                ancestor_cache[t] = acc
+            return ancestor_cache[t]
+
+        codes = set()
+        for t in parents:
+            if t in obsolete or not t.startswith("ECO:"):
+                continue
+            anc = ancestors(t) | {t}
+            if ECO_EXPERIMENTAL_ROOT in anc and ECO_MANUAL_ROOT in anc:
+                codes.add(t)
+
+        if not codes:
+            raise ValueError("no se encontró ningún término bajo ambas raíces")
+        print(f"ECO: {len(codes)} códigos de evidencia experimental con curación manual (desde {path})")
+        return codes
+    except Exception as e:
+        print(f"[Aviso] No se pudo usar {path} ({e}); se usa la lista fija de códigos ECO robustos.")
+        return set(ROBUST_ECO_CODES_FALLBACK)
+
+
+UNIPROT_MUTATION_CACHE = {}
+
+def _empty_evidence_entry() -> dict:
+    return {"pmids": set(), "robust_pmids": set(), "eco_codes": set(),
+            "sources": set(), "robust_descriptions": set()}
+
+
+def _add_evidences(entry: dict, evidences: list) -> bool:
+    """Acumula PMIDs y códigos ECO en la entrada. Devuelve True si alguna
+    evidencia es robusta (código ECO en ROBUST_ECO_CODES citado en PubMed)."""
+    robust = False
+    for ev in evidences:
+        code = str(ev.get("code", "")).strip()
+        if code:
+            entry["eco_codes"].add(code)
+        src = ev.get("source", {})
+        if str(src.get("name", "")).lower() == "pubmed" and src.get("id"):
+            pmid = str(src.get("id")).strip()
+            entry["pmids"].add(pmid)
+            if code in ROBUST_ECO_CODES:
+                entry["robust_pmids"].add(pmid)
+                robust = True
+    return robust
+
+
+def get_uniprot_variations_for_accession(accession: str) -> dict:
+    """
+    Descarga una sola vez todas las mutaciones del receptor (variantes naturales
+    y mutagénesis dirigida de UniProt) y las indexa por nomenclatura. Cada
+    entrada guarda todos los PMIDs, los PMIDs respaldados por un código ECO
+    robusto, los códigos ECO observados, las fuentes ("variant"/"mutagenesis")
+    y el efecto curado de los experimentos de mutagénesis con evidencia robusta:
+        {"A189V": {"pmids": [...], "robust_pmids": [...], "eco_codes": [...],
+                   "sources": [...], "robust_descriptions": [...]}}
+    """
+    if accession in UNIPROT_MUTATION_CACHE:
+        return UNIPROT_MUTATION_CACHE[accession]
+
+    mut_to_evidence = {}
+
+    # 1. Variantes naturales
+    url = f"https://www.ebi.ac.uk/proteins/api/variation/{accession}"
+    try:
+        r = requests.get(url, headers={"Accept": "application/json"}, timeout=10)
+        if r.ok:
+            data = r.json()
+            features = data.get("features", [])
+            for feat in features:
+                # Extraer mutación (ej. wildType: A, mutatedType: V, begin: 189 -> A189V)
+                wt = feat.get("wildType", "")
+                mut = feat.get("mutatedType", "")
+                pos = feat.get("begin", "")
+
+                if wt and mut and pos:
+                    mut_key = f"{wt}{pos}{mut}"
+                    entry = mut_to_evidence.setdefault(mut_key, _empty_evidence_entry())
+                    entry["sources"].add("variant")
+
+                    # Evidencias en el nivel raíz del feature y dentro de associations
+                    evidences = list(feat.get("evidences", []))
+                    for assoc in feat.get("association", []):
+                        evidences.extend(assoc.get("evidences", []))
+                    _add_evidences(entry, evidences)
+    except Exception as e:
+        print(f"[Aviso] No se pudieron precargar mutaciones UniProt para {accession}: {e}")
+
+    # 2. Mutagénesis dirigida (features MUTAGEN). La API no da el residuo
+    #    silvestre, así que se toma de la secuencia canónica. Solo se indexan
+    #    sustituciones de un único residuo; los mutantes múltiples o de rango
+    #    (p.ej. 385-387 -> EDE) no son comparables con una nomenclatura simple.
+    url = f"https://www.ebi.ac.uk/proteins/api/features/{accession}?types=MUTAGEN"
+    try:
+        r = requests.get(url, headers={"Accept": "application/json"}, timeout=10)
+        if r.ok:
+            data = r.json()
+            sequence = data.get("sequence", "") or ""
+            for feat in data.get("features", []):
+                begin, end = str(feat.get("begin", "")), str(feat.get("end", ""))
+                mut = str(feat.get("alternativeSequence", "") or "").upper()
+                if begin != end or not begin.isdigit() or len(mut) != 1 or not mut.isalpha():
+                    continue
+                pos = int(begin)
+                if pos < 1 or pos > len(sequence):
+                    continue
+                wt = sequence[pos - 1].upper()
+
+                entry = mut_to_evidence.setdefault(f"{wt}{pos}{mut}", _empty_evidence_entry())
+                entry["sources"].add("mutagenesis")
+                if _add_evidences(entry, feat.get("evidences", [])):
+                    desc = str(feat.get("description", "") or "").strip()
+                    if desc:
+                        entry["robust_descriptions"].add(desc)
+    except Exception as e:
+        print(f"[Aviso] No se pudo precargar la mutagénesis UniProt para {accession}: {e}")
+
+    mut_to_evidence = {
+        k: {field: sorted(vals) for field, vals in v.items()}
+        for k, v in mut_to_evidence.items() if v["pmids"]
+    }
+    UNIPROT_MUTATION_CACHE[accession] = mut_to_evidence
+    return mut_to_evidence
+
+
+def lookup_uniprot_evidence(accession: str, mutation: str) -> dict:
+    """Busca la mutación en el índice de UniProt probando todos sus sinónimos
+    (p.ej. "Ala189Val" o "p.A189V" se resuelven a la clave "A189V")."""
+    uniprot_map = get_uniprot_variations_for_accession(accession)
+    for syn in [mutation] + get_mutation_synonyms(mutation):
+        if syn in uniprot_map:
+            return uniprot_map[syn]
+    return {field: [] for field in _empty_evidence_entry()}
+
+
+def _esearch(db: str, term: str, retmax: int, sort: str = "relevance") -> list:
+    _ncbi_throttle()
+    url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
+    params = {
+        "db": db,
+        "term": term,
+        "retmode": "json",
+        "retmax": retmax,
+        "sort": sort,
+        "email": "pipeline@research.org"
+    }
+    try:
+        r = requests.get(url, params=params, timeout=8)
+        if r.ok:
+            return r.json().get("esearchresult", {}).get("idlist", [])
+    except Exception:
+        pass
     return []
 
 
-def efetch_abstracts_batch(pmids, rate_limiter, api_key=None):
-    if not pmids:
-        return {}
-    url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
-    params = {'db': 'pubmed', 'id': ",".join(pmids), 'retmode': 'xml'}
-    if api_key:
-        params['api_key'] = api_key
-
-    for attempt in range(5):
-        rate_limiter.wait()
-        try:
-            res = requests.post(url, data=params, timeout=40)
-            if res.status_code == 200:
-                try:
-                    root = ET.fromstring(res.content)
-                except ET.ParseError:
-                    return {pmid: "" for pmid in pmids}
-
-                results = {}
-                for article in root.findall(".//PubmedArticle"):
-                    pmid_el = article.find(".//PMID")
-                    if pmid_el is None or not pmid_el.text:
-                        continue
-                    pmid = pmid_el.text.strip()
-                    parts = ["".join(ab.itertext()).strip() for ab in article.findall(".//Abstract/AbstractText")]
-                    parts = [p for p in parts if p]
-                    if parts:
-                        results[pmid] = " ".join(parts)
-                    else:
-                        title = article.findtext(".//ArticleTitle") or ""
-                        results[pmid] = f"[Title only] {title}".strip()
-
-                for pmid in pmids:
-                    results.setdefault(pmid, "")
-                return results
-            elif res.status_code == 429:
-                time.sleep(2 ** attempt)
-        except requests.exceptions.RequestException:
-            pass
-    return {pmid: "" for pmid in pmids}
-
-
-# ============================================================
-# STAGE 3: FULL PAPER EXTRACTION & FILTERING (PMC)
-# ============================================================
-def map_pmids_to_pmcids(pmids, rate_limiter, api_key=None):
-    """Resolves PMIDs to PMCIDs via NCBI ID Converter API."""
-    if not pmids:
-        return {}
-    mapping = {}
-    url = "https://www.ncbi.nlm.nih.gov/pmc/utils/idconv/v1.0/"
-    params = {"ids": ",".join(pmids), "format": "json"}
-    if api_key:
-        params["api_key"] = api_key
-
-    rate_limiter.wait()
+def _pmc_ids_to_pmids(pmc_ids: list) -> list:
+    """Convierte IDs de PMC (hits de texto completo) a PMIDs vía elink, para
+    poder recuperar después el abstract correspondiente con efetch/pubmed."""
+    if not pmc_ids:
+        return []
+    _ncbi_throttle()
+    url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/elink.fcgi"
+    params = {
+        "dbfrom": "pmc",
+        "db": "pubmed",
+        "id": ",".join(pmc_ids),
+        "retmode": "json",
+        "email": "pipeline@research.org"
+    }
+    pmids = []
     try:
-        res = requests.get(url, params=params, timeout=20)
-        if res.ok:
-            for record in res.json().get("records", []):
-                if "pmcid" in record and "pmid" in record:
-                    mapping[str(record["pmid"])] = str(record["pmcid"])
-    except requests.exceptions.RequestException:
+        r = requests.get(url, params=params, timeout=8)
+        if r.ok:
+            linksets = r.json().get("linksets", [])
+            for ls in linksets:
+                for linksetdb in ls.get("linksetdbs", []):
+                    pmids.extend(linksetdb.get("links", []))
+    except Exception:
         pass
-    return mapping
+    return [str(p) for p in pmids]
 
 
-def fetch_pmc_full_text(pmcid, rate_limiter):
-    """Fetches full-text passages from PMC BioC JSON API."""
-    url = f"https://www.ncbi.nlm.nih.gov/research/bionlp/RESTful/pmcoa.cgi/BioC_json/{pmcid}/unicode"
-    rate_limiter.wait()
+def search_pubmed_pmc(gene: str, clean_id: str, mutation: str, max_articles: int = 15) -> tuple:
+    # 1. PMIDs directos desde la caché de UniProt para ESTA mutación concreta
+    api_pmids = lookup_uniprot_evidence(clean_id, mutation)["pmids"]
+
+    # 2. Construir la query ampliando el gen con sus alias/nombres completos
+    #    (muchos artículos citan "FSH receptor" y no "FSHR", por ejemplo) y
+    #    generando más sinónimos de la mutación.
+    gene_terms = GENE_ALIASES.get(gene, [gene])
+    gene_query = " OR ".join(f'"{g}"' for g in gene_terms)
+    synonyms = get_mutation_synonyms(mutation)
+    mut_query = " OR ".join([f'"{s}"' for s in synonyms])
+    term_str = f"({gene_query}) AND ({mut_query})"
+
+    pubmed_pmids = _esearch("pubmed", term_str, retmax=max_articles)
+
+    # 3. Búsqueda complementaria en PMC (texto completo). Muchas mutaciones
+    #    solo se mencionan en resultados/tablas del cuerpo del artículo y
+    #    nunca aparecen en el abstract, así que el buscador de solo-abstracts
+    #    (pubmed) las pierde. Aquí buscamos en PMC y traemos de vuelta los
+    #    PMIDs equivalentes para poder recuperar sus abstracts.
+    pmc_hits = _esearch("pmc", term_str, retmax=max_articles)
+    pmc_pmids = _pmc_ids_to_pmids(pmc_hits)
+
+    # 4. Si la búsqueda estricta (gen AND mutación) no dio nada, relajar:
+    #    permitir que la mutación aparezca junto a cualquier alias del gen,
+    #    sin exigir todas las palabras del nombre completo (más recall, más
+    #    riesgo de falsos positivos, pero luego el LLM filtra el fenotipo).
+    if not pubmed_pmids and not pmc_pmids:
+        relaxed_term = f"({gene}) AND ({mut_query})"
+        pubmed_pmids = _esearch("pubmed", relaxed_term, retmax=max_articles)
+
+    # Combinar PMIDs únicos específicos de ESTA mutación
+    all_pmids = list(dict.fromkeys(
+        list(pubmed_pmids) + list(pmc_pmids) + list(api_pmids)
+    ))[:max_articles]
+
+    if not all_pmids:
+        return "", []
+
+    # 5. Descargar los abstracts de los papers específicos de la mutación
+    _ncbi_throttle()
+    efetch_url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+    fetch_params = {
+        "db": "pubmed",
+        "id": ",".join(all_pmids),
+        "retmode": "xml",
+        "email": "pipeline@research.org"
+    }
+
+    abstracts = []
     try:
-        res = requests.get(url, timeout=30)
-        if res.ok:
-            data = res.json()
-            passages = []
-            for doc in data.get("documents", []):
-                for passage in doc.get("passages", []):
-                    text = passage.get("text", "")
-                    if text:
-                        passages.append(text)
-            return " ".join(passages)
-    except requests.exceptions.RequestException:
+        r_fetch = requests.get(efetch_url, params=fetch_params, timeout=12)
+        if r_fetch.ok:
+            root = ET.fromstring(r_fetch.content)
+            for article in root.findall(".//PubmedArticle"):
+                nodes = article.findall(".//AbstractText")
+                text = " ".join([n.text for n in nodes if n.text])
+                if text:
+                    abstracts.append(text)
+    except Exception:
         pass
-    return ""
+
+    return " \n ".join(abstracts), all_pmids
+
+# =============================================================================
+# ENSEMBLE LLM CALIBRADO CON KEYWORDS (SOFT VOTING)
+# =============================================================================
+class LLMEnsembleVoting:
+    def __init__(self, device: str = "cpu"):
+        dev = 0 if device == "cuda" else -1
+        print("Cargando DeBERTa-v3-large...")
+        self.deberta = pipeline("zero-shot-classification", model="MoritzLaurer/DeBERTa-v3-large-mnli-fever-anli-ling-wanli", device=dev)
+        print("Cargando BART-large...")
+        self.bart = pipeline("zero-shot-classification", model="facebook/bart-large-mnli", device=dev)
+        print("Cargando RoBERTa-large...")
+        self.roberta = pipeline("zero-shot-classification", model="FacebookAI/roberta-large-mnli", device=dev)
+        self.models = [self.deberta, self.bart, self.roberta]
+
+    def ensemble_vote(self, text: str):
+        if not text or len(text.strip()) < 30:
+            return "unknown", 0.0
+
+        text_lower = text.lower()
+
+        # 1. Conteo de keywords biomédicas
+        kw_scores = {cat: 0 for cat in TAXONOMY_KEYWORDS}
+        for cat, kw_list in TAXONOMY_KEYWORDS.items():
+            for kw in kw_list:
+                if re.search(r'\b' + re.escape(kw) + r'\b', text_lower):
+                    kw_scores[cat] += 1
+
+        # Si solo tiene menciones de incertidumbre, se queda como unknown (no descrita)
+        if kw_scores["unknown"] > 0 and sum(kw_scores[c] for c in SEED_CLASSES) == 0:
+            return "unknown", 0.0
+
+        # 2. Inferencia Zero-Shot (Soft Voting) sobre las clases funcionales
+        sample = text[:1800]
+        votes = {cat: 0.0 for cat in LABEL_TO_CLASS.values()}
+        total_weight = 0.0
+
+        for model in self.models:
+            try:
+                res = model(
+                    sample,
+                    candidate_labels=CANDIDATE_LABELS,
+                    hypothesis_template="The biological effect of this mutation in the receptor is {}.",
+                    multi_label=False
+                )
+                for label, score in zip(res["labels"], res["scores"]):
+                    internal_cat = LABEL_TO_CLASS[label]
+                    votes[internal_cat] += score
+                    total_weight += score
+            except Exception:
+                continue
+
+        if total_weight == 0.0:
+            return "unknown", 0.0
+
+        # 3. Fusión de probabilidades con priors de keywords
+        probs = {cat: votes[cat] / total_weight for cat in votes}
+        for cat in SEED_CLASSES:
+            count = kw_scores.get(cat, 0)
+            if count > 0:
+                probs[cat] *= (1.0 + 0.25 * min(count, 4))
+
+        best_effect = max(probs, key=probs.get)
+        confidence = probs[best_effect] / sum(probs.values())
+
+        # Si la confianza es baja (< 0.35 para 4 clases), no forzamos etiqueta: queda NO descrita
+        if confidence < 0.35:
+            return "unknown", float(confidence)
+
+        return best_effect, float(confidence)
 
 
-def verify_functional_relevance(mutation_str, text, gene_synonyms):
+# =============================================================================
+# SCORE BY PROXIMITY EN EL ESPACIO DE CONCEPTOS (k-NN)
+# =============================================================================
+def assign_non_described_by_concept_space(df: pd.DataFrame, X_concepts_norm: np.ndarray, n_neighbors: int = 15) -> pd.DataFrame:
     """
-    Validates whether the specific substitution pattern and the target protein
-    co-occur within the paper context.
+    Imputa el fenotipo funcional a las variantes no descritas usando
+    únicamente como anclas las mutaciones descritas con clase biológica definida.
     """
-    if not text:
-        return False
+    described_mask = (df["is_described"] == True) & (df["described_effect"].isin(SEED_CLASSES))
+    non_described_mask = ~described_mask
 
-    aa_orig, pos, aa_new = parse_mutation(mutation_str)
-    patterns = [re.escape(str(mutation_str))]
-    if aa_orig:
-        long_name = f"{AA_3_LETTERS[aa_orig]}{pos}{AA_3_LETTERS[aa_new]}"
-        patterns.extend([
-            re.escape(long_name),
-            re.escape(f"p.{long_name}"),
-            re.escape(f"p.{mutation_str}"),
-            re.escape(f"{AA_3_LETTERS[aa_orig].lower()}{pos}-to-{AA_3_LETTERS[aa_new].lower()}")
-        ])
+    n_desc = int(described_mask.sum())
+    n_nondesc = int(non_described_mask.sum())
+    print(f"\n[Concept Space k-NN] Mutaciones descritas (seed funcional): {n_desc} | A inferir por proximidad: {n_nondesc}")
 
-    mut_pattern = re.compile(r'\b(' + '|'.join(patterns) + r')\b', re.IGNORECASE)
-    gene_pattern = re.compile(r'\b(' + '|'.join([re.escape(g) for g in gene_synonyms]) + r')\b', re.IGNORECASE)
+    if n_desc == 0:
+        raise ValueError("No se encontraron mutaciones descritas con fenotipo funcional para propagar.")
 
-    has_mutation = bool(mut_pattern.search(text))
-    has_gene = bool(gene_pattern.search(text))
-    return has_mutation and has_gene
+    # 1. Ajustar el k-NN sobre las mutaciones descritas en la esfera L2
+    X_described = X_concepts_norm[described_mask]
+    described_effects = df.loc[described_mask, "described_effect"].values
 
+    k = min(n_neighbors, n_desc)
+    knn = NearestNeighbors(n_neighbors=k, metric="euclidean")
+    knn.fit(X_described)
 
-# ============================================================
-# STAGE 4: THREE-LLM SOFT VOTING ENSEMBLE
-# ============================================================
-def ensemble_soft_voting(models, text, candidate_labels):
-    """
-    Applies soft voting over model predictions weighted dynamically by their top confidence.
-    """
-    predictions = [model(text, candidate_labels=candidate_labels) for model in models]
-    top_confs = [pred["scores"][0] for pred in predictions]
-    total_conf = sum(top_confs) if sum(top_confs) > 0 else 1.0
-    weights = [c / total_conf for c in top_confs]
+    # 2. Consultar vecindario para las mutaciones no descritas
+    X_non_desc = X_concepts_norm[non_described_mask]
+    distances, indices = knn.kneighbors(X_non_desc)
+    non_desc_indices = df[non_described_mask].index
 
-    combined_scores = {label: 0.0 for label in candidate_labels}
-    for pred, weight in zip(predictions, weights):
-        for label, score in zip(pred["labels"], pred["scores"]):
-            combined_scores[label] += score * weight
+    # 3. Asignación mediante voto ponderado por proximidad angular
+    for i, orig_idx in enumerate(non_desc_indices):
+        neighbor_dists = distances[i]
+        neighbor_effs = described_effects[indices[i]]
 
-    best_label = max(combined_scores, key=combined_scores.get)
-    return best_label, combined_scores[best_label]
+        # Similitud en la hiperesfera
+        weights = 1.0 / (1.0 + neighbor_dists)
 
+        class_weights = {c: 0.0 for c in SEED_CLASSES}
+        for eff, w in zip(neighbor_effs, weights):
+            class_weights[eff] += w
 
-# ============================================================
-# STAGE 5: EVALUATION & PROXIMITY SCORING (KNN KERNEL)
-# ============================================================
-def safe_parse_vector(v):
-    if isinstance(v, (list, np.ndarray)):
-        return np.array(v, dtype=float)
-    if isinstance(v, str):
-        v = v.strip()
-        if v.startswith("[") and v.endswith("]"):
-            return np.array(ast.literal_eval(v), dtype=float)
-        return np.array([float(x) for x in re.split(r'[,;\s]+', v) if x], dtype=float)
-    return np.zeros(1, dtype=float)
+        total_w = sum(class_weights.values())
+        best_effect = max(class_weights, key=class_weights.get)
+        proximity_score = class_weights[best_effect] / total_w if total_w > 0 else 0.0
+
+        df.loc[orig_idx, "predicted_effect"] = best_effect
+        df.loc[orig_idx, "score_by_proximity"] = float(proximity_score)
+
+    return df
 
 
-def compute_proximity_score(target_vec, ref_vectors, ref_scores, bandwidth=10.0, distance_threshold=5.0):
-    if len(ref_vectors) == 0:
-        return 0.0
-    diff = ref_vectors - target_vec
-    sq_dist = np.sum(diff ** 2, axis=-1)
-    weights = np.exp(-sq_dist / (2.0 * (bandwidth ** 2))) * ref_scores
-
-    mask = sq_dist < distance_threshold
-    num = np.sum(weights[mask])
-    den = np.sum(weights)
-    return float(num / den) if den > 0 else 0.0
-
-
-# ============================================================
-# MAIN ORCHESTRATION PIPELINE
-# ============================================================
-def parse_arguments():
-    parser = argparse.ArgumentParser(description="Multi-stage Mutation Functional Validation Pipeline")
-    parser.add_argument("--input", required=True, help="Input Excel/CSV file with mutations")
-    parser.add_argument("--keywords", required=True, help="Excel file containing functional target labels")
-    parser.add_argument("--output-dir", default="./output", help="Directory to save output files")
-    parser.add_argument("--gene", default="FSHR", help="HGNC Gene symbol")
-    parser.add_argument("--gene-synonyms", nargs="+", default=["FSHR", "follicle-stimulating hormone receptor", "FSH receptor"])
-    parser.add_argument("--ncbi-api-key", default=None, help="NCBI Entrez API Key")
-    parser.add_argument("--device", type=int, default=-1, help="CUDA device index (-1 for CPU)")
-    parser.add_argument("--max-workers", type=int, default=4, help="Parallel threads for network queries")
-    return parser.parse_args()
-
-
+# =============================================================================
+# MAIN PIPELINE
+# =============================================================================
 def main():
-    args = parse_arguments()
-    os.makedirs(args.output_dir, exist_ok=True)
+    parser = argparse.ArgumentParser(description="Validación funcional de clusters con propagación de fenotipos en concept space")
+    parser.add_argument("-i", "--input", default="test_df_clusters.csv", help="Archivo con clusters y vectores de conceptos")
+    parser.add_argument("-o", "--output", default="results_validation", help="Directorio de salida")
+    parser.add_argument("-k", "--neighbors", default=15, type=int, help="Número de vecinos para concept space k-NN")
+    parser.add_argument("-t", "--threshold", default=0.65, type=float, help="Umbral de proximidad para contingencia final")
+    parser.add_argument("-d", "--device", default="cuda", choices=["cuda", "cpu"])
+    parser.add_argument("-m", "--max-articles", default=15, type=int, help="Máximo de artículos (PMIDs) a recuperar por mutación")
+    parser.add_argument("--eco-obo", default="eco.obo", help="Ruta a eco.obo (se descarga si no existe)")
+    args = parser.parse_args()
 
-    print(">>> Loading input dataset...")
-    df_raw = load_input_table(args.input)
-    col_mut = "nomenclatura" if "nomenclatura" in df_raw.columns else df_raw.columns[0]
-    mutations = df_raw[col_mut].astype(str).str.strip().tolist()
+    global ROBUST_ECO_CODES
+    ROBUST_ECO_CODES = load_robust_eco_codes(args.eco_obo)
 
-    concept_col = next((c for c in df_raw.columns if "vector_conceptos" in c.lower()), None)
-    cluster_col = next((c for c in df_raw.columns if "cluster" in c.lower()), None)
+    out_dir = Path(args.output)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    contingency_dir = out_dir / "contingency_tables"
+    contingency_dir.mkdir(parents=True, exist_ok=True)
 
-    # --- Step 1: Ensembl VEP rsID Extraction ---
-    print(">>> Querying Ensembl VEP for variant rsIDs...")
-    ensembl_limiter = RateLimiter(8)
-    protein_id = get_ensembl_canonical_protein(args.gene)
-    parsed_mutations = [parse_mutation(m) for m in mutations]
-    rsid_map = fetch_rsids_ensembl_batch(protein_id, parsed_mutations, ensembl_limiter)
+    print(f"Cargando dataset: {args.input}")
+    df = pd.read_pickle(args.input) if str(args.input).endswith(".pkl") else pd.read_csv(args.input)
+    df_eval = df.copy()
 
-    # --- Step 2: PubMed Search (Nomenclature OR rsID) ---
-    print(">>> Searching PubMed for publications matching nomenclature/rsIDs...")
-    ncbi_qps = 8 if args.ncbi_api_key else 2
-    ncbi_limiter = RateLimiter(ncbi_qps)
+    if "vector_conceptos" not in df_eval.columns:
+        raise KeyError("La columna 'vector_conceptos' es requerida para el k-NN en el espacio de conceptos.")
 
-    search_records = []
-    with ThreadPoolExecutor(max_workers=args.max_workers) as executor:
-        futures = {}
-        for idx, mut in enumerate(mutations):
-            tup = parse_mutation(mut)
-            rsid = rsid_map.get(tup)
-            query = build_esearch_query(mut, rsid, args.gene_synonyms)
-            futures[executor.submit(query_pubmed_esearch, query, ncbi_limiter, args.ncbi_api_key)] = (idx, mut, rsid)
+    print("Extrayendo y normalizando L2 la matriz de conceptos...")
 
-        for future in as_completed(futures):
-            idx, mut, rsid = futures[future]
-            pmids = future.result()
-            search_records.append({"idx": idx, "mutation": mut, "rsid": rsid or "", "pmids": pmids})
+    # Pipeline de preprocesamiento utilizado en el clustering: StandardScaler + Normalización L2
+    X_concepts = np.vstack(df_eval["vector_conceptos"].apply(parse_vector))
+    scaler = StandardScaler()
+    X_concepts_scaled = scaler.fit_transform(X_concepts)
+    X_concepts_norm = normalize(X_concepts_scaled, norm="l2", axis=1)
 
-    search_records.sort(key=lambda x: x["idx"])
+    nom_col = "nomenclatura" if "nomenclatura" in df_eval.columns else "Nomenclature"
+    ensemble = LLMEnsembleVoting(device=args.device)
 
-    # --- Step 3: Paper Retrieval & Validation (Abstract & PMC Full-Text) ---
-    print(">>> Retrieving literature and executing strict functional relevance filtering...")
-    all_unique_pmids = unique_list([p for r in search_records for p in r["pmids"]])
-    abstracts_map = {}
-    for i in range(0, len(all_unique_pmids), 200):
-        batch = all_unique_pmids[i:i + 200]
-        abstracts_map.update(efetch_abstracts_batch(batch, ncbi_limiter, args.ncbi_api_key))
+    # Inicializar columnas de resultados de PubMed + LLM
+    described_effects = []
+    soft_confidences = []
+    pmid_records = []
+    is_described_flags = []
+    resolved_genes = []
+    evidence_levels = []
+    robust_pmid_records = []
+    eco_code_records = []
+    source_records = []
+    curated_effect_records = []
 
-    pmc_id_map = map_pmids_to_pmcids(all_unique_pmids, ncbi_limiter, args.ncbi_api_key)
+    print(f"\nProcesando {len(df_eval)} mutaciones con PubMed + LLMs...")
+    for idx, row in df_eval.iterrows():
+        nom = str(row[nom_col]).strip()
+        gene, clean_id = resolve_gene_and_accession(row, args.input)
+        resolved_genes.append(gene)
 
-    described_mutations = []
-    non_described_mutations = []
+        lit_text, pmids = search_pubmed_pmc(gene, clean_id, nom, max_articles=args.max_articles)
+        pmid_records.append(";".join(pmids))
 
-    for item in search_records:
-        mut = item["mutation"]
-        confirmed_texts = []
-        confirmed_pmids = []
+        uniprot_ev = lookup_uniprot_evidence(clean_id, nom)
+        has_robust = len(uniprot_ev["robust_pmids"]) > 0
+        robust_pmid_records.append(";".join(uniprot_ev["robust_pmids"]))
+        eco_code_records.append(";".join(uniprot_ev["eco_codes"]))
+        evidence_levels.append("robust" if has_robust else ("weak" if pmids else "none"))
+        source_records.append(";".join(uniprot_ev["sources"]))
+        curated_effect_records.append(" | ".join(uniprot_ev["robust_descriptions"]))
 
-        for pmid in item["pmids"]:
-            text_context = abstracts_map.get(pmid, "")
-            # If PMC full text is accessible, prefer it for exhaustive searching
-            if pmid in pmc_id_map:
-                full_text = fetch_pmc_full_text(pmc_id_map[pmid], ncbi_limiter)
-                if full_text:
-                    text_context = full_text
+        # El efecto curado de la mutagénesis (validado experimentalmente) va al
+        # principio del texto para que quede dentro de la ventana que lee el LLM.
+        if uniprot_ev["robust_descriptions"]:
+            curated = " ".join(
+                f"UniProt curated mutagenesis effect of {nom}: {d}"
+                for d in uniprot_ev["robust_descriptions"]
+            )
+            lit_text = f"{curated} \n {lit_text}"
 
-            if verify_functional_relevance(mut, text_context, args.gene_synonyms):
-                confirmed_pmids.append(pmid)
-                confirmed_texts.append(text_context)
-
-        orig_row = df_raw.iloc[item["idx"]]
-        vector_val = orig_row[concept_col] if concept_col else []
-        cluster_val = orig_row[cluster_col] if cluster_col else np.nan
-
-        if confirmed_pmids:
-            described_mutations.append({
-                "mutation": mut,
-                "rsid": item["rsid"],
-                "pmids": ";".join(confirmed_pmids),
-                "combined_text": " ".join(confirmed_texts)[:3500],
-                "vector_conceptos": vector_val,
-                "cluster": cluster_val
-            })
+        # Mutación descrita (ground truth) SOLO si tiene evidencia ECO robusta en
+        # UniProt, papers recuperados y el LLM extrae un fenotipo funcional claro.
+        # Las variantes con evidencia débil se tratan como no descritas y se
+        # imputan por k-NN.
+        if has_robust and len(pmids) > 0 and len(lit_text.strip()) >= 30:
+            effect, conf = ensemble.ensemble_vote(lit_text)
+            if effect in SEED_CLASSES:
+                is_described_flags.append(True)
+                described_effects.append(effect)
+                soft_confidences.append(conf)
+            else:
+                is_described_flags.append(False)
+                described_effects.append(None)
+                soft_confidences.append(0.0)
         else:
-            non_described_mutations.append({
-                "mutation": mut,
-                "rsid": item["rsid"],
-                "pmids": "",
-                "vector_conceptos": vector_val,
-                "cluster": cluster_val
+            is_described_flags.append(False)
+            described_effects.append(None)
+            soft_confidences.append(0.0)
+
+        if (idx + 1) % 50 == 0 or (idx + 1) == len(df_eval):
+            print(f"Progreso: {idx + 1}/{len(df_eval)} mutaciones analizadas.")
+
+    df_eval["Resolved_Gene"] = resolved_genes
+    df_eval["PMIDs"] = pmid_records
+    df_eval["Robust_PMIDs"] = robust_pmid_records
+    df_eval["ECO_codes"] = eco_code_records
+    df_eval["evidence_level"] = evidence_levels
+    df_eval["UniProt_sources"] = source_records
+    df_eval["UniProt_curated_effect"] = curated_effect_records
+    df_eval["is_described"] = is_described_flags
+    df_eval["described_effect"] = described_effects
+    df_eval["llm_confidence"] = soft_confidences
+
+    print("\nNivel de evidencia:", df_eval["evidence_level"].value_counts().to_dict())
+    print(f"Ground truth (evidencia robusta + fenotipo claro): {int(df_eval['is_described'].sum())}")
+
+    # Inicializar columnas de predicción: las descritas conservan su fenotipo experimental
+    df_eval["predicted_effect"] = df_eval["described_effect"]
+    df_eval["score_by_proximity"] = np.nan
+
+    # Asignar a las NO descritas mediante k-NN en el espacio de conceptos
+    df_eval = assign_non_described_by_concept_space(
+        df=df_eval,
+        X_concepts_norm=X_concepts_norm,
+        n_neighbors=args.neighbors
+    )
+
+    # Exportar resultados completos
+    results_csv = out_dir / "validation_results.csv"
+    df_eval.to_csv(results_csv, index=False)
+    print(f"\nResultados completos exportados a: {results_csv}")
+
+    # =========================================================================
+    # TABLAS DE CONTINGENCIA Y MÉTRICAS
+    # =========================================================================
+    cluster_cols = sorted([c for c in df_eval.columns if 'cluster' in c.lower()])
+
+    # Filtrar por umbral de proximidad o presencia en literatura
+    df_filtered = df_eval[(df_eval["is_described"] == True) | (df_eval["score_by_proximity"] >= args.threshold)]
+    print(f"\nEvaluando contingencia sobre {len(df_filtered)} mutaciones (Descritas + score >= {args.threshold})...")
+
+    all_counts = []
+    all_normalized = []
+    metrics_list = []
+
+    for col in cluster_cols:
+        # Frecuencias absolutas
+        ct_counts = pd.crosstab(
+            df_filtered[col],
+            df_filtered["predicted_effect"],
+            rownames=["Cluster_ID"],
+            colnames=["Predicted_Effect"],
+            margins=True,
+            margins_name="Total"
+        ).reset_index()
+        ct_counts.insert(0, "K_Resolution", col)
+        all_counts.append(ct_counts)
+
+        # Frecuencias normalizadas por columna
+        ct_col = pd.crosstab(
+            df_filtered[col],
+            df_filtered["predicted_effect"],
+            rownames=["Cluster_ID"],
+            colnames=["Predicted_Effect"],
+            normalize="columns",
+            margins=True,
+            margins_name="Total"
+        ).round(4).reset_index()
+        ct_col.insert(0, "K_Resolution", col)
+        all_normalized.append(ct_col)
+
+        # ARI y NMI
+        if df_filtered[col].nunique() > 1:
+            ari = adjusted_rand_score(df_filtered["predicted_effect"], df_filtered[col])
+            nmi = normalized_mutual_info_score(df_filtered["predicted_effect"], df_filtered[col])
+
+            desc_df = df_filtered[df_filtered["is_described"] == True]
+            ari_desc = adjusted_rand_score(desc_df["described_effect"], desc_df[col]) if len(desc_df) > 0 else np.nan
+            nmi_desc = normalized_mutual_info_score(desc_df["described_effect"], desc_df[col]) if len(desc_df) > 0 else np.nan
+
+            metrics_list.append({
+                "Cluster_Column": col,
+                "Samples_Evaluated": len(df_filtered),
+                "Described_Samples": len(desc_df),
+                "ARI_Total": float(ari),
+                "NMI_Total": float(nmi),
+                "ARI_Described_Only": float(ari_desc),
+                "NMI_Described_Only": float(nmi_desc)
             })
 
-    print(f"    - Described mutations (confirmed in literature): {len(described_mutations)}")
-    print(f"    - Non-described mutations: {len(non_described_mutations)}")
-
-    # --- Step 4: Three-LLM Soft Voting Classification ---
-    df_desc = pd.DataFrame(described_mutations)
-    df_non_desc = pd.DataFrame(non_described_mutations)
-
-    df_keywords = pd.read_excel(args.keywords)
-    candidate_labels = [str(k).strip() for k in df_keywords["Tipo Efecto"].dropna().unique()]
-    label_to_cluster_idx = {lbl: idx for idx, lbl in enumerate(candidate_labels)}
-
-    if not df_desc.empty:
-        print(">>> Initializing transformer zero-shot classification ensemble...")
-        cls_deberta = pipeline("zero-shot-classification", model="MoritzLaurer/DeBERTa-v3-large-mnli", device=args.device)
-        cls_bart = pipeline("zero-shot-classification", model="facebook/bart-large-mnli", device=args.device)
-        cls_biobert = pipeline("zero-shot-classification", model="pritamdeka/BioBERT-mnli-snli-scinli", device=args.device)
-        models = [cls_deberta, cls_bart, cls_biobert]
-
-        print(">>> Processing literature with LLM ensemble...")
-        predicted_effects = []
-        confidences = []
-
-        for text in df_desc["combined_text"]:
-            pred_label, conf = ensemble_soft_voting(models, text, candidate_labels)
-            predicted_effects.append(pred_label)
-            confidences.append(conf)
-
-        df_desc["described_effect"] = predicted_effects
-        df_desc["confidence"] = confidences
-
-        # Clustering accuracy: compare predicted label index with cluster ID
-        mapped_pred_idx = df_desc["described_effect"].map(label_to_cluster_idx)
-        df_desc["accuracy_score"] = (mapped_pred_idx == df_desc["cluster"]).astype(int)
-    else:
-        df_desc["described_effect"] = []
-        df_desc["confidence"] = []
-        df_desc["accuracy_score"] = []
-
-    # --- Step 5: Proximity-Based Scoring for Non-Described Mutations ---
-    print(">>> Computing proximity-based scores for non-described variants...")
-    if not df_non_desc.empty:
-        if not df_desc.empty and df_desc["accuracy_score"].notna().any():
-            ref_vectors = np.array([safe_parse_vector(v) for v in df_desc["vector_conceptos"]])
-            ref_scores = df_desc["accuracy_score"].to_numpy(dtype=float)
-
-            prox_scores = []
-            for v in df_non_desc["vector_conceptos"]:
-                target_vec = safe_parse_vector(v)
-                score = compute_proximity_score(target_vec, ref_vectors, ref_scores)
-                prox_scores.append(score)
-            df_non_desc["proximity_score"] = prox_scores
-        else:
-            df_non_desc["proximity_score"] = 0.0
-
-    # Clean intermediate full texts before serialization
-    if "combined_text" in df_desc.columns:
-        df_desc.drop(columns=["combined_text"], inplace=True)
-
-    out_file = os.path.join(args.output_dir, "validation_results.xlsx")
-    with pd.ExcelWriter(out_file, engine="openpyxl") as writer:
-        df_desc.to_excel(writer, sheet_name="described_mutations", index=False)
-        df_non_desc.to_excel(writer, sheet_name="non_described_mutations", index=False)
-
-    print(f">>> Complete. Output saved successfully to: {out_file}")
+    # Guardar tablas consolidadas
+    if all_counts:
+        pd.concat(all_counts, ignore_index=True).to_csv(contingency_dir / "Contingency_all_K_counts.csv", index=False)
+    if all_normalized:
+        pd.concat(all_normalized, ignore_index=True).to_csv(contingency_dir / "Contingency_all_K_by_column.csv", index=False)
+    if metrics_list:
+        pd.DataFrame(metrics_list).to_csv(out_dir / "clustering_metrics.csv", index=False)
+        print(f"Métricas y tablas consolidadas guardadas en: {out_dir}")
 
 
 if __name__ == "__main__":

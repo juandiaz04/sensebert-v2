@@ -1,5 +1,32 @@
 # Logs
 *.log
 
+# Cache files
+*.swp
+
+# Images not correctly saved
+*.png
+*.jpg
+
+# Unused files
+ejemplo_api.json
+eco.obo
+foldx_subset.csv
+load_dataset.ipynb
+print_result.py
+protein_clusters_id30.csv
+prueba_log.py
+quantify_salt_bridge_overload.py
+window_graph_coverage.py
+README_v2.md 
+
 # Batch unprocessed data
 data_partitions_complete/
+foldx_repro_work/
+foldx_work/
+mmseqs_work/
+partitions/
+ptm_graph_work/
+
+# Non-valid inputs
+input_modelo_with_interactions.pkl
