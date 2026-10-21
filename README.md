@@ -49,6 +49,16 @@ This also installs the `sensebert/` package in editable mode (`pip install -e .`
 
 PyTorch is installed from the official pip wheels, not the conda `pytorch` channel.
 
+## Pretrained weights
+
+| Version | Protein graph | Weights |
+|---|---|---|
+| V1 | No | [Download]() |
+| V2 (beta) | No | [Download]() |
+| V2 (beta) | Yes | [Download]() |
+
+Pass the downloaded `.pth` file with `--weights` to the validation and inference scripts. For the V2 weights with protein graph, `validation/valid_binary.py` also needs a graph store (`--graphs`, see step 4 of [Dataset generation](#dataset-generation)).
+
 **External (not in the environment):**
 
 - FoldX 5 binary (academic license, https://foldxsuite.crg.eu/), passed with `--foldx-bin` to `scripts/foldx_features.py`.
