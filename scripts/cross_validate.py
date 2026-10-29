@@ -34,7 +34,7 @@ from scipy.stats import spearmanr
 
 from sensebert.utils import assign_keyword, clean_null_values, create_dataset_cross_validation, categorical_vocab_size, compute_recon_stats, compute_input_stats, graph_3d_stats_for, train, evaluate_model
 from sensebert.protein_graph import load_graph_store
-from sensebert.model import SenseBERT, TOKEN_GROUP_NAMES
+from sensebert.model import SenseBERT, TOKEN_GROUP_NAMES, FREE_OBJECTIVES
 from sensebert.constants import VOCAB_DOMAIN, VOCAB_PTM, VOCAB_LOCALIZATION
 
 
@@ -65,6 +65,8 @@ def run_cv():
     parser.add_argument('--valid-size', type=float, default=0.1, help='Proportion of the whole dataset used, inside each fold, as nested VALIDATION for checkpoint selection (default: 0.1)')
     parser.add_argument('--drop-tokens', nargs='*', default=[], choices=TOKEN_GROUP_NAMES, help='Ablation: input token groups the model is trained (and evaluated) without, e.g. --drop-tokens window ptm_type ptm_distance')
     parser.add_argument('--graphs', type=str, default=None, help='Residue graph store directory (compute_protein_graph.py); if omitted, the model is trained without the residue graph')
+    parser.add_argument('--free-objective', type=str, default='recon', choices=FREE_OBJECTIVES, help='Objective of the free concept neurons: recon (regress the 4 structural descriptors), mlm (recover a masked context token, self-supervised) or none (only the batch penalties; ablation) (default: recon)')
+    parser.add_argument('--mlm-prob', type=float, default=0.5, help='With --free-objective mlm: fraction of each training batch with one masked context token (default: 0.5)')
     args = parser.parse_args()
 
     base_path = args.output.rstrip('/')
@@ -115,6 +117,7 @@ def run_cv():
             recon_mean=recon_mean, recon_std=recon_std, **input_stats,
             use_graph=graph_store is not None, graph_3d_mean=graph_3d_mean, graph_3d_std=graph_3d_std,
             dropped_tokens=args.drop_tokens,
+            free_objective=args.free_objective, mlm_prob=args.mlm_prob,
         )
         model.to(args.device)
 

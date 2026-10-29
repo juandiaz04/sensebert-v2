@@ -48,7 +48,7 @@ from sklearn.tree import DecisionTreeRegressor, plot_tree
 from sensebert.utils import *
 from sensebert.constants import AA_TO_IDX, VOCAB_DOMAIN, VOCAB_PTM, VOCAB_LOCALIZATION, PROTEINS_OF_INTEREST
 
-from sensebert.model import SenseBERT
+from sensebert.model import SenseBERT, free_objective_of
 from sensebert.protein_graph import load_graph_store
 
 
@@ -221,7 +221,8 @@ def val_loop():
   esm_dim = len(df['esm_embedding'].iloc[0])
   # Graph input stats come from the checkpoint's buffers via load_state_dict
   model = SenseBERT(
-      esm_dim=esm_dim, total_vocab_size=vocab_size, use_blosum_init=False, use_graph=uses_graph
+      esm_dim=esm_dim, total_vocab_size=vocab_size, use_blosum_init=False, use_graph=uses_graph,
+      free_objective=free_objective_of(state_dict),
   )
   model.load_state_dict(state_dict)
   model.to(device)

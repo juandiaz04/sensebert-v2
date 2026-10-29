@@ -40,7 +40,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
 
 from sensebert.constants import AA_TO_IDX, SEQUENCE_WINDOW_RADIUS, PROTEINS_OF_INTEREST
-from sensebert.model import SenseBERT
+from sensebert.model import SenseBERT, free_objective_of
 from sensebert.protein_graph import load_graph_store, extract_neighborhood
 from sensebert.utils import clean_null_values, find_balanced_protein_split
 
@@ -101,6 +101,7 @@ def main():
         esm_dim=state_dict["esm_projection.0.weight"].shape[1],
         total_vocab_size=state_dict["global_tokenizer.weight"].shape[0],
         use_graph=True,
+        free_objective=free_objective_of(state_dict),
     )
     model.load_state_dict(state_dict)
     model.to(args.device)

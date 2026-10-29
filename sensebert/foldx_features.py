@@ -82,6 +82,7 @@ def structure_source_of(protein_df: pd.DataFrame):
     return sources[0] if len(sources) else None
 
 import requests
+from sensebert import http_cache
 
 from sensebert.constants import AA1_TO_AA3, aa3_to_1
 
@@ -232,7 +233,7 @@ def fetch_uniprot_pdb_segments(pdb_id: str, uniprot_id: str, chain_id: str):
     clean_uid = str(uniprot_id).split('-')[0].strip()
     url = f"https://www.ebi.ac.uk/pdbe/api/mappings/uniprot_segments/{pdb_id.lower()}"
     try:
-        res = requests.get(url, timeout=10)
+        res = http_cache.get(url, timeout=10)
         if res.status_code != 200:
             return []
         data = res.json()
@@ -268,7 +269,7 @@ def fetch_seqres_to_author_map(pdb_id: str, chain_id: str):
     """
     url = f"https://www.ebi.ac.uk/pdbe/api/pdb/entry/residue_listing/{pdb_id.lower()}/chain/{chain_id}"
     try:
-        res = requests.get(url, timeout=10)
+        res = http_cache.get(url, timeout=10)
         if res.status_code != 200:
             return {}
         seq_to_auth = {}

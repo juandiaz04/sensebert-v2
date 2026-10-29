@@ -16,7 +16,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from tqdm import tqdm
-from sensebert.model import MutationEffectDataset, SenseBERT
+from sensebert.model import MutationEffectDataset, SenseBERT, MLM_IGNORE_INDEX
 from torch.utils.data import DataLoader
 import pandas as pd
 from sklearn.model_selection import train_test_split, GroupShuffleSplit, StratifiedGroupKFold
@@ -38,6 +38,7 @@ import time
 from pathlib import Path
 from bioservices import UniProt
 import requests
+from sensebert import http_cache
 
 def batch_variance_regularization(concepts, target_std=0.5, eps=1e-4):
     """VICReg-style variance term: penalizes every concept neuron whose standard
@@ -72,7 +73,7 @@ def loss_fn(outputs, targets, probs, concepts, criterion, device, epoch=0,
     2. Concept correlation penalty: Calculates the covariance matrix of the learned concepts in the batch and penalizes cross-correlations (off-diagonal) to encourage each neuron to learn something different and avoid redundant concepts.
     3. Batch variance penalty (VICReg-style): Discourages the concept space from collapsing by penalizing neurons whose value barely changes across the batch. Its weight is annealed in linearly over `variance_warmup_epochs` so it does not fight early learning of the primary binary task.
     Penalties 2 and 3 are computed on the NORMALIZED concepts returned by SenseBERT.forward, so they cannot be satisfied by just shrinking the activations.
-    4. Reconstruction penalty (optional, only active if recon_pred/recon_target are provided): trains the "free" concept neurons (model.SenseBERT) against structural/evolutionary features, since they receive no gradient from the binary head otherwise.
+    4. Objective of the "free" concept neurons (optional, only active if recon_pred/recon_target are provided), since they receive no gradient from the binary head otherwise: MSE against the structural features (free_objective="recon", float targets) or cross-entropy on the masked context token (free_objective="mlm", integer targets). Both are weighted by `recon_weight`.
     This is necessary because the dimensionality of ESM is much larger than that of the other features, and those embeddings already represent very powerful predictions by themselves. We want the model to attend to the other features to refine those predictions.
     """
 
@@ -119,7 +120,13 @@ def loss_fn(outputs, targets, probs, concepts, criterion, device, epoch=0,
     # the others. Rows/dimensions excluded here still fully participate in loss_base,
     # loss_orthogonality and loss_variance above -- this is not a
     # row-level dropna.
-    if recon_pred is not None and recon_target is not None:
+    if recon_pred is not None and recon_target is not None and not torch.is_floating_point(recon_target):
+        # MLM objective (SenseBERT(free_objective="mlm")): class indices of the masked
+        # tokens, MLM_IGNORE_INDEX for the samples where nothing was masked
+        if (recon_target != MLM_IGNORE_INDEX).any():
+            loss_mlm = F.cross_entropy(recon_pred, recon_target, ignore_index=MLM_IGNORE_INDEX)
+            total_loss = total_loss + recon_weight * loss_mlm
+    elif recon_pred is not None and recon_target is not None:
         valid_mask = ~torch.isnan(recon_target)
         if valid_mask.any():
             loss_recon = F.mse_loss(recon_pred[valid_mask], recon_target[valid_mask])
@@ -437,7 +444,7 @@ def fetch_sequences_batch(protein_ids, batch_size=90, retry_batch_size=20, reque
     def fetch_chunk(chunk):
         query = " OR ".join(f"accession:{pid}" for pid in chunk)
         url = f"https://rest.uniprot.org/uniprotkb/stream?query={query}&format=fasta"
-        r = requests.get(url, timeout=60)
+        r = http_cache.get(url, timeout=60)
         return r
 
     clean_ids = sorted({str(p).split('-')[0].strip() for p in protein_ids})
@@ -990,7 +997,7 @@ def search_eve_scores(df, eve_dir):
             url = f"https://rest.uniprot.org/uniprotkb/search?query={query}&fields=accession,id&size={chunk_size}"
 
             try:
-                response = requests.get(
+                response = http_cache.get(
                     url, headers={"Accept": "application/json"}, timeout=20
                 )
                 if response.status_code == 200:
@@ -1118,7 +1125,7 @@ def search_eve_scores_for_concepts(df, eve_dir: str, gene_id: str, col_mutation_
         url = f"https://rest.uniprot.org/uniprotkb/search?query={query}&fields=accession,id&size=1"
 
         try:
-            response = requests.get(
+            response = http_cache.get(
                 url, headers={"Accept": "application/json"}, timeout=20
             )
             if response.status_code == 200:

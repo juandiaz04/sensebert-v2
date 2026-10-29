@@ -41,6 +41,7 @@ import esm
 import numpy as np
 import pandas as pd
 import requests
+from sensebert import http_cache
 import torch
 import networkx as nx
 from Bio.Blast import NCBIWWW, NCBIXML
@@ -83,7 +84,7 @@ def get_all_reviewed_human_proteins(seed=None):
     """
     url = f"https://rest.uniprot.org/uniprotkb/stream?query={UNIPROT_HUMAN_REVIEWED}&format=list"
     try:
-        res = requests.get(url, timeout=(10, 120))
+        res = http_cache.get(url, timeout=(10, 120))
         if res.status_code == 200:
             ids = [line.strip() for line in res.text.splitlines() if line.strip()]
             random.Random(seed).shuffle(ids)
@@ -105,7 +106,7 @@ def get_similar_proteins_uniprot(uniprot_id, limit=50):
     url_info = f"https://rest.uniprot.org/uniprotkb/{uniprot_id}.json"
     similar_ids = []
     try:
-        res = requests.get(url_info)
+        res = http_cache.get(url_info)
         if res.status_code != 200: return []
         data = res.json()
         interpro_ids = []
@@ -115,14 +116,14 @@ def get_similar_proteins_uniprot(uniprot_id, limit=50):
         if interpro_ids:
             ipr = interpro_ids[0]
             search_url = f"https://rest.uniprot.org/uniprotkb/search?query=xref:interpro:{ipr} AND {UNIPROT_HUMAN_REVIEWED}&format=json&size={limit}"
-            s_res = requests.get(search_url)
+            s_res = http_cache.get(search_url)
             if s_res.status_code == 200:
                 similar_ids = [e['primaryAccession'] for e in s_res.json()['results']]
         if not similar_ids:
             prot_name = data.get('proteinDescription', {}).get('recommendedName', {}).get('fullName', {}).get('value', '')
             query_name = prot_name.split()[-1] if prot_name else "receptor"
             search_url = f"https://rest.uniprot.org/uniprotkb/search?query={query_name} AND {UNIPROT_HUMAN_REVIEWED}&format=json&size={limit}"
-            s_res = requests.get(search_url)
+            s_res = http_cache.get(search_url)
             if s_res.status_code == 200:
                 similar_ids = [e['primaryAccession'] for e in s_res.json()['results']]
     except Exception as e:
@@ -139,7 +140,7 @@ def download_uniprot_features(uniprot_id):
     """
     url = f"https://rest.uniprot.org/uniprotkb/{uniprot_id}.json"
     try:
-        response = requests.get(url, timeout=10)
+        response = http_cache.get(url, timeout=10)
     except Exception: return None
     
     domains, ptms, localizations = [], [], []
@@ -240,7 +241,7 @@ def download_variation_data(uniprot_id):
     try:
         # (connect, read) timeout: the read one is the max wait between bytes, so
         # large proteins whose response takes a while to start are not cut off
-        response = requests.get(url, headers=headers, timeout=(10, 60))
+        response = http_cache.get(url, headers=headers, timeout=(10, 60))
     except Exception as e:
         print(f"  [{uniprot_id}] variation API error: {type(e).__name__}")
         return None
@@ -472,7 +473,7 @@ def get_best_complex_pdb_by_uniprot(uniprot_id):
     api_url = f"https://www.ebi.ac.uk/pdbe/api/mappings/best_structures/{clean_uid}"
     
     try:
-        response = requests.get(api_url, timeout=10)
+        response = http_cache.get(api_url, timeout=10)
         if response.status_code != 200: return None
         
         data = response.json()
@@ -484,7 +485,7 @@ def get_best_complex_pdb_by_uniprot(uniprot_id):
         for struct in structures:
             pdb_id = struct.get("pdb_id")
             summary_url = f"https://www.ebi.ac.uk/pdbe/api/pdb/entry/summary/{pdb_id}"
-            sum_res = requests.get(summary_url, timeout=10)
+            sum_res = http_cache.get(summary_url, timeout=10)
             
             if sum_res.status_code == 200:
                 summary_data = sum_res.json().get(pdb_id, [{}])[0]
@@ -501,7 +502,7 @@ def get_best_complex_pdb_by_uniprot(uniprot_id):
         if not best_pdb_id: return None
 
         pdb_download_url = f"https://files.rcsb.org/download/{best_pdb_id.upper()}.pdb"
-        pdb_res = requests.get(pdb_download_url, timeout=15)
+        pdb_res = http_cache.get(pdb_download_url, timeout=15)
         if pdb_res.status_code == 200:
             return {
                 "pdb_id": best_pdb_id,
@@ -650,7 +651,7 @@ def fetch_alphafold_pdb(uniprot_id):
     clean_uid = str(uniprot_id).split('-')[0].strip()
     canonical_id = f"AF-{clean_uid}-F1"
     try:
-        api_res = requests.get(f"https://alphafold.ebi.ac.uk/api/prediction/{clean_uid}", timeout=10)
+        api_res = http_cache.get(f"https://alphafold.ebi.ac.uk/api/prediction/{clean_uid}", timeout=10)
         if api_res.status_code == 200:
             entries = api_res.json() or []
             canonical = next((e for e in entries if e.get("entryId") == canonical_id), None)
@@ -659,11 +660,11 @@ def fetch_alphafold_pdb(uniprot_id):
                     print(f"  [{clean_uid}] AlphaFold DB has no model of the canonical sequence "
                           f"(only {[e.get('entryId') for e in entries]}) -- no AlphaFold structure")
                 return None
-            pdb_res = requests.get(canonical.get("pdbUrl"), timeout=30)
+            pdb_res = http_cache.get(canonical.get("pdbUrl"), timeout=30)
             if pdb_res.status_code == 200:
                 return pdb_res.text
         # API unreachable / model download failed: try the canonical file directly
-        fallback_res = requests.get(f"https://alphafold.ebi.ac.uk/files/{canonical_id}-model_v4.pdb", timeout=30)
+        fallback_res = http_cache.get(f"https://alphafold.ebi.ac.uk/files/{canonical_id}-model_v4.pdb", timeout=30)
         if fallback_res.status_code == 200:
             return fallback_res.text
     except Exception:
@@ -779,7 +780,7 @@ EMBEDDING_STAGE_COLS = ['esm_embedding', 'esm_score', 'closeness_3d', 'betweenne
 def fetch_pdb_entry(pdb_id, receptor_chain):
     """Downloads a given PDB entry, in the same dict format as get_best_complex_pdb_by_uniprot."""
     try:
-        pdb_res = requests.get(f"https://files.rcsb.org/download/{str(pdb_id).upper()}.pdb", timeout=15)
+        pdb_res = http_cache.get(f"https://files.rcsb.org/download/{str(pdb_id).upper()}.pdb", timeout=15)
         if pdb_res.status_code == 200:
             return {"pdb_id": pdb_id, "pdb_string": pdb_res.text, "receptor_chain": receptor_chain}
     except Exception:
@@ -869,7 +870,7 @@ def fetch_full_sequence(protein_id):
     """
     url = f"https://rest.uniprot.org/uniprotkb/{protein_id}.json"
     try:
-        res = requests.get(url, timeout=10)
+        res = http_cache.get(url, timeout=10)
         if res.status_code == 200: return res.json().get('sequence', {}).get('value', None)
     except Exception: return None
     return None

@@ -11,7 +11,7 @@ from torch import nn
 from transformers import AutoTokenizer, AutoModel
 from sklearn.metrics.pairwise import cosine_similarity
 
-from sensebert.model import SenseBERT
+from sensebert.model import SenseBERT, free_objective_of
 from sensebert.utils import MutationEffectDataset, compute_esm_score_stats, vocab_mapping, categorical_vocab_size
 from sensebert.predict import fetch_uniprot_data, extract_structural_features, silent_evaluate, decide_structure, PTM_GRAPH_UNKNOWN
 from sensebert.create_dataset import download_uniprot_features, esm_residue_outputs
@@ -327,7 +327,8 @@ def main():
 
     loader = torch.utils.data.DataLoader(inference_dataset, batch_size=args.batch_size, shuffle=False)
 
-    sense_model = SenseBERT(esm_dim=int(target_dim), total_vocab_size=int(target_vocab_size), use_graph=uses_graph)
+    sense_model = SenseBERT(esm_dim=int(target_dim), total_vocab_size=int(target_vocab_size), use_graph=uses_graph,
+                            free_objective=free_objective_of(state_dict))
     sense_model.load_state_dict(state_dict)
 
     if hasattr(sense_model, 'global_tokenizer') and isinstance(sense_model.global_tokenizer, nn.Embedding):

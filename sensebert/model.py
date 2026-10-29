@@ -21,7 +21,28 @@ from sensebert.constants import (
     BLOSUM62_MATRIX, PHYSICAL_PROPERTIES, GRAPH_MAX_HOPS, GRAPH_MAX_NODES, GRAPH_SEQ_OFFSET_CLIP,
     SEQUENCE_WINDOW_SIZE,
 )
-from sensebert.protein_graph import extract_neighborhood, NUM_ANNOT_COLS, NUM_3D_COLS, NUM_EDGE_FEATURES
+from sensebert.protein_graph import extract_neighborhood, NUM_ANNOT_COLS, NUM_3D_COLS, NUM_EDGE_FEATURES, PAD_AA
+
+# Training objective of the "free" concept neurons (the ones that do not feed the binary head):
+#   recon -- regress the 4 structural descriptors of the WT residue (closeness, betweenness,
+#            salt bridge, interface). Note these are also model inputs (WT token, graph nodes).
+#   mlm   -- self-supervised: one context token is masked and the free neurons must recover
+#            it (masked language modeling). No external tool or label is involved.
+#   none  -- no own objective: only the batch-level penalties of utils.loss_fn (ablation).
+FREE_OBJECTIVES = ["recon", "mlm", "none"]
+
+# Ignore index of the MLM targets (samples without a masked token)
+MLM_IGNORE_INDEX = -100
+
+
+def free_objective_of(state_dict):
+    """Free-neuron objective a checkpoint was trained with, read from its weights, so the
+    scripts that load a checkpoint rebuild the same heads (older checkpoints -> 'recon')."""
+    if any(k.startswith("mlm_head.") for k in state_dict):
+        return "mlm"
+    if any(k.startswith("reconstruction_head.") for k in state_dict):
+        return "recon"
+    return "none"
 
 
 class MutationEffectDataset(torch.utils.data.Dataset):
@@ -281,11 +302,19 @@ class SenseBERT(nn.Module):
         graph_num_layers=2,
         graph_max_hops=GRAPH_MAX_HOPS,
         dropped_tokens=None,
+        free_objective="recon",
+        mlm_prob=0.5,
     ):
         super().__init__()
         self.d_model = d_model
         self._esm_dim = esm_dim
         self._total_vocab_size = total_vocab_size
+        if free_objective not in FREE_OBJECTIVES:
+            raise ValueError(f"Unknown free_objective {free_objective!r}; valid: {FREE_OBJECTIVES}")
+        self.free_objective = free_objective
+        self.mlm_prob = mlm_prob
+        self.window_size = window_size
+        self.num_amino_acids = num_amino_acids
 
         assert binary_concept_dim <= concept_dim, "binary_concept_dim no puede superar concept_dim"
         self.concept_dim = concept_dim
@@ -475,15 +504,28 @@ class SenseBERT(nn.Module):
         # "how pathogenic" -- e.g. mechanism-related structure.
         self.output_layer = nn.Linear(binary_concept_dim, 1)
 
-        if self.free_concept_dim > 0:
+        self.reconstruction_head = None
+        self.mlm_head = None
+        if self.free_concept_dim > 0 and free_objective == "recon":
             self.reconstruction_head = nn.Sequential(
                 nn.Linear(self.free_concept_dim, self.free_concept_dim * 2),
                 nn.GELU(),
                 # Targets: closeness_3d, betweenness_3d, salt_bridge_3d, is_interface_3d
                 nn.Linear(self.free_concept_dim * 2, 4),
             )
-        else:
-            self.reconstruction_head = None
+        elif self.free_concept_dim > 0 and free_objective == "mlm":
+            # Masked token: replaces the embedding of the token to recover (before the slot
+            # embedding is added, so the encoder still knows WHICH slot is masked).
+            self.mask_token = nn.Parameter(torch.zeros(1, 1, d_model))
+            nn.init.normal_(self.mask_token, std=0.02)
+            # Input: the free neurons + one-hot of the masked slot (the question being asked).
+            # Output: one shared label space = categorical vocabulary (domain / PTM type,
+            # global indices) followed by the amino acids (window residues).
+            self.mlm_head = nn.Sequential(
+                nn.Linear(self.free_concept_dim + self.num_tokens, self.free_concept_dim * 4),
+                nn.GELU(),
+                nn.Linear(self.free_concept_dim * 4, total_vocab_size + num_amino_acids),
+            )
 
     def esm_dim(self):
         return self._esm_dim
@@ -552,6 +594,46 @@ class SenseBERT(nn.Module):
         x3d = torch.where(missing, torch.zeros_like(x3d), x3d)
         return x3d, missing.float()
 
+    def sample_mlm_targets(self, domain_label, ptm_type, sequence_window):
+        """Picks, for a random `mlm_prob` fraction of the batch, ONE context token to mask.
+        Candidates: the domain and PTM-type tokens (when known, index > 0) and the window
+        residues other than the mutated position (which is also the WT token) and padding.
+        Localization is not a candidate: the membrane topology of every graph node already
+        gives it away. Returns ([B] masked slot, -1 = none; [B] target in the head's label
+        space, MLM_IGNORE_INDEX = none)."""
+        B, device = domain_label.size(0), domain_label.device
+        groups = token_group_indices(self.window_size)
+        center = self.window_size // 2
+
+        candidates = torch.zeros(B, self.num_tokens, dtype=torch.bool, device=device)
+        candidates[:, groups["domain"][0]] = domain_label > 0
+        candidates[:, groups["ptm_type"][0]] = ptm_type > 0
+        window_slots = torch.tensor(groups["window"], device=device)
+        known_window = sequence_window != PAD_AA
+        known_window[:, center] = False
+        candidates[:, window_slots] = known_window
+        candidates &= ~self.token_drop_mask.unsqueeze(0)  # never ask for an ablated token
+
+        # Each available GROUP (domain, PTM type, window) is equally likely, then a uniform
+        # position inside the window: a plain uniform choice over the 20 window slots + 2
+        # categorical ones would ask for an amino acid ~90% of the time, the easiest target
+        # to recover from the ESM embedding alone. A sample is masked with prob mlm_prob.
+        weights = candidates.float()
+        weights[:, window_slots] /= weights[:, window_slots].sum(dim=1, keepdim=True).clamp(min=1.0)
+        has_candidate = candidates.any(dim=1)
+        weights[~has_candidate, 0] = 1.0  # placeholder row for multinomial, deselected below
+        slot = torch.multinomial(weights, 1).squeeze(1)
+        selected = has_candidate & (torch.rand(B, device=device) < self.mlm_prob)
+        slot = torch.where(selected, slot, torch.full_like(slot, -1))
+
+        # Target in the shared label space: categorical vocabulary, then amino acids
+        window_pos = (slot - groups["window"][0]).clamp(0, self.window_size - 1)
+        aa_target = self._total_vocab_size + sequence_window.gather(1, window_pos.unsqueeze(1)).squeeze(1)
+        target = torch.where(slot == groups["domain"][0], domain_label, aa_target)
+        target = torch.where(slot == groups["ptm_type"][0], ptm_type, target)
+        target = torch.where(selected, target, torch.full_like(target, MLM_IGNORE_INDEX))
+        return slot, target
+
     def forward(
         self,
         esm_repr,
@@ -616,6 +698,23 @@ class SenseBERT(nn.Module):
 
         if bert_input.size(1) != self.num_tokens:
             raise ValueError(f"Expected {self.num_tokens} input tokens (window_size={self.num_tokens - 8}), got {bert_input.size(1)}")
+
+        # MLM objective of the free neurons: only while training (evaluation and inference
+        # always see the full, unmasked input)
+        mlm_slot = mlm_target = None
+        if self.mlm_head is not None and self.training and self.mlm_prob > 0:
+            mlm_slot, mlm_target = self.sample_mlm_targets(domain_label, ptm_type, sequence_window)
+            masked = F.one_hot(mlm_slot.clamp(min=0), self.num_tokens).bool() & (mlm_slot >= 0).unsqueeze(1)
+            bert_input = torch.where(masked.unsqueeze(-1), self.mask_token.expand_as(bert_input), bert_input)
+            # A masked window residue is also hidden in the residue graph, where the node at
+            # the same sequence offset would otherwise give its amino acid away
+            if graph is not None and self.graph_encoder is not None:
+                offset = mlm_slot - token_group_indices(self.window_size)["window"][0] - self.window_size // 2
+                is_window = mlm_slot >= token_group_indices(self.window_size)["window"][0]
+                node_offset = graph["seq_off"].long() - self.graph_encoder.offset_clip
+                hide = is_window.unsqueeze(1) & (node_offset == offset.unsqueeze(1))
+                graph = {**graph, "aa": torch.where(hide, torch.full_like(graph["aa"], PAD_AA), graph["aa"])}
+
         bert_input = bert_input + self.slot_embedding
 
         # True = ignore as key: dropped token groups (ablations) and, below, graph padding
@@ -653,6 +752,12 @@ class SenseBERT(nn.Module):
             # it per element, so unknown values send no gradient through reconstruction.
             raw_recon_target = wt_features_3d
             recon_target = (raw_recon_target - self.recon_mean) / self.recon_std
+        elif mlm_target is not None:
+            # Classification instead of regression: recon_target is then a LongTensor of
+            # class indices (MLM_IGNORE_INDEX = nothing masked), utils.loss_fn tells them apart
+            slot_onehot = F.one_hot(mlm_slot.clamp(min=0), self.num_tokens).float()
+            recon_pred = self.mlm_head(torch.cat([free_concepts, slot_onehot], dim=1))
+            recon_target = mlm_target
         else:
             recon_pred, recon_target = None, None
 
