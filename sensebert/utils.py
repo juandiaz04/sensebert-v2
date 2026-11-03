@@ -1225,6 +1225,74 @@ def search_eve_scores_for_concepts(df, eve_dir: str, gene_id: str, col_mutation_
         print(f"Critical error while merging DataFrames: {e}")
         raise e
 
+def train_one_epoch(model, train_loader, criterion, optimizer, device, epoch, threshold=0.5):
+    """One pass over `train_loader` with backpropagation. Returns (mean full loss, accuracy %)."""
+    total_train_loss = 0.0
+    model.train()
+    correct = 0
+    total = 0
+
+    pbar = tqdm(train_loader, leave=False)
+    pbar.set_description(f"Epoch {epoch+1}")
+
+    for batch in pbar:
+        # All data is moved to device
+        esm_repr = batch['esm_repr'].to(device)
+        ptm_type = batch['ptm_type'].to(device)
+        loc = batch['loc_label'].to(device)
+        dom = batch['domain_label'].to(device)
+        wt = batch['wt_aa'].to(device)
+        mut = batch['mut_aa'].to(device)
+        dist = batch['distance_to_ptm'].to(device)
+        sequence_window = batch['sequence_window'].to(device)
+
+        features = batch['wt_features_3d'].to(device)
+        ptm_graph = batch['ptm_graph_features'].to(device)
+        graph = batch_graph_to_device(batch, device)
+
+        targets = batch['effect_label'].to(device).float().unsqueeze(1)
+
+        optimizer.zero_grad()
+
+        # Forward pass and loss function calculation
+        # NOTE: esm_score is deliberately not passed to the model (see model.py) --
+        # it stays available in `batch` for diagnostics elsewhere, just unused here.
+        output, concepts, recon_pred, recon_target = model(
+            esm_repr, ptm_type, loc, dom, wt, mut, dist, sequence_window, features, ptm_graph, graph=graph
+        )
+
+        probs = torch.sigmoid(output)
+        loss = loss_fn(output, targets, probs, concepts, criterion, device, epoch,
+                        recon_pred=recon_pred, recon_target=recon_target)
+
+        preds = (probs > threshold).float()
+
+        correct += (preds == targets).sum().item()
+        total += targets.size(0)
+        total_train_loss += loss.item()
+
+        # Backpropagation
+        loss.backward()
+        optimizer.step()
+
+        # Update progress bar
+        acc = 100 * correct / total
+        pbar.set_postfix(Loss=f"{loss.item():.4f}", Acc=f"{acc:.2f}%")
+
+    return total_train_loss / max(len(train_loader), 1), 100 * correct / max(total, 1)
+
+
+def _checkpoint(model, metadata):
+    checkpoint = {
+        'state_dict': model.state_dict(),
+        'esm_dim': model.esm_dim(),
+        'vocab_size': model.total_vocab_size()
+    }
+    if metadata is not None:
+        checkpoint.update(metadata)
+    return checkpoint
+
+
 def train(model, train_loader, valid_loader, criterion, optimizer, device, num_epochs=100, save_path='best_model.pth', threshold=0.5, metadata=None):
     """Function for training, evaluation and saving of the best models.
     For each epoch, accuracy and train loss is measured over every batch. Every 5 epochs, the
@@ -1241,63 +1309,16 @@ def train(model, train_loader, valid_loader, criterion, optimizer, device, num_e
     device (torch.device): Device in which training will be performed (CPU or CUDA).
     num_epochs (int): Number of training epochs (default: 100).
     save_path (str): Output path where best model weights will be saved (default: 'best_model.pth').
+    Returns:
+    int: Epoch (1-based) of the saved checkpoint (best validation AUPRC); 0 if none was saved.
     """
-    
+
     # AUPRC will start below any achievable value
     best_auprc = -1.0
-    
+    best_epoch = 0
+
     for epoch in range(num_epochs):
-        total_train_loss = 0.0
-        model.train()
-        correct = 0
-        total = 0
-        
-        pbar = tqdm(train_loader, leave=False)
-        pbar.set_description(f"Epoch {epoch+1}")
-        
-        for batch in pbar:
-            # All data is moved to device
-            esm_repr = batch['esm_repr'].to(device)
-            ptm_type = batch['ptm_type'].to(device)
-            loc = batch['loc_label'].to(device)
-            dom = batch['domain_label'].to(device)
-            wt = batch['wt_aa'].to(device)
-            mut = batch['mut_aa'].to(device)
-            dist = batch['distance_to_ptm'].to(device)
-            sequence_window = batch['sequence_window'].to(device)
-
-            features = batch['wt_features_3d'].to(device)
-            ptm_graph = batch['ptm_graph_features'].to(device)
-            graph = batch_graph_to_device(batch, device)
-
-            targets = batch['effect_label'].to(device).float().unsqueeze(1)
-
-            optimizer.zero_grad()
-
-            # Forward pass and loss function calculation
-            # NOTE: esm_score is deliberately not passed to the model (see model.py) --
-            # it stays available in `batch` for diagnostics elsewhere, just unused here.
-            output, concepts, recon_pred, recon_target = model(
-                esm_repr, ptm_type, loc, dom, wt, mut, dist, sequence_window, features, ptm_graph, graph=graph
-            )
-
-            probs = torch.sigmoid(output)
-            loss = loss_fn(output, targets, probs, concepts, criterion, device, epoch,
-                            recon_pred=recon_pred, recon_target=recon_target)
-            
-            preds = (probs > threshold).float() 
-            
-            correct += (preds == targets).sum().item()
-            total += targets.size(0)
-            total_train_loss += loss.item()
-
-            # Backpropagation
-            loss.backward()
-            optimizer.step()
-
-            # Update progress bar
-            acc = 100 * correct / total
-            pbar.set_postfix(Loss=f"{loss.item():.4f}", Acc=f"{acc:.2f}%")
+        train_loss, _ = train_one_epoch(model, train_loader, criterion, optimizer, device, epoch, threshold)
 
         # Best model is saved every 5 epochs
         if (epoch + 1) % 5 == 0:
@@ -1308,24 +1329,29 @@ def train(model, train_loader, valid_loader, criterion, optimizer, device, num_e
             val_acc = (np.array(actual_labels) == np.array(predictions)).mean() * 100
             val_auprc = average_precision_score(actual_labels, val_probs)
 
-            print(f"Epoch {epoch+1} | Train Loss (full): {total_train_loss / len(train_loader):.4f} | Val BCE: {val_loss:.4f} | Val Acc: {val_acc:.2f}% | Val AUPRC: {val_auprc:.4f}")
+            print(f"Epoch {epoch+1} | Train Loss (full): {train_loss:.4f} | Val BCE: {val_loss:.4f} | Val Acc: {val_acc:.2f}% | Val AUPRC: {val_auprc:.4f}")
 
             # Model is saved if the validation AUPRC has improved
             if val_auprc > best_auprc:
                 best_auprc = val_auprc
-                checkpoint = {
-                    'state_dict': model.state_dict(),
-                    'esm_dim': model.esm_dim(),
-                    'vocab_size': model.total_vocab_size()
-                }
-                if metadata is not None:
-                    checkpoint.update(metadata)
-            
+                best_epoch = epoch + 1
                 if save_path is not None:
-                    torch.save(checkpoint, save_path)
+                    torch.save(_checkpoint(model, metadata), save_path)
                     print(f"New record, saving model to {save_path}")
                 else:
                     print(f"Skipping storage of weights")
+    return best_epoch
+
+
+def train_fixed_epochs(model, train_loader, criterion, optimizer, device, num_epochs, save_path, threshold=0.5, metadata=None):
+    """Training WITHOUT validation, for the final model fitted on 100% of the data: exactly
+    `num_epochs` epochs (typically chosen from the checkpoint epochs of cross-validation,
+    since there is no held-out data left for early stopping), then the weights are saved."""
+    for epoch in range(num_epochs):
+        train_loss, train_acc = train_one_epoch(model, train_loader, criterion, optimizer, device, epoch, threshold)
+        print(f"Epoch {epoch+1}/{num_epochs} | Train Loss (full): {train_loss:.4f} | Train Acc: {train_acc:.2f}%")
+    torch.save(_checkpoint(model, metadata), save_path)
+    print(f"Final model saved to {save_path}")
 
 
 def assign_keyword(df, vocab, column, device, batch_size=256):
@@ -1387,54 +1413,76 @@ def assign_keyword(df, vocab, column, device, batch_size=256):
     # Return the column transformed to the N-class vocabulary
     return df[column].map(expert_mapping)
 
-def create_dataset_cross_validation(df, num_folds=5, min_seq_id=0.3, graph_store=None, valid_size=0.1, random_state=42):
-    """Creates the folds for cross-validation, grouped by homology cluster and stratified
-    by label (StratifiedGroupKFold): each fold's test set is 1/num_folds of the data.
-    Nested validation: inside each fold, a validation split is carved out of the TRAIN
-    clusters (never the fold's test), and train() selects the checkpoint with it -- so
-    each fold's test set is evaluated only once and the mean over folds is unbiased.
+def cross_validation_folds(df, num_folds=5, min_seq_id=0.3, valid_size=0.1, random_state=42,
+                           proteins_of_interest=None, cluster_cache_path=None):
+    """Cross-validation folds shared by cross_validate.py (V2) and train_v1.py (V1):
+    StratifiedGroupKFold over MMseqs2 homology clusters (no protein or homolog in two
+    splits), with the clusters of ALL the proteins of interest merged into one group, so
+    they are held out together in a single fold (the "GPCR fold"). Inside every fold a
+    validation split is carved out of the TRAIN clusters only (checkpoint selection), so
+    each fold's test set is evaluated once and the mean over folds is unbiased.
     Args:
-    df (pd.DataFrame): DataFrame containing all mutations and training features
-    num_folds (int): Number of test groups in which the algorithm will divide the dataset
-    min_seq_id (float): Sequence identity (0-1) above which proteins are grouped together
-    so homologs never straddle two splits within a fold (default: 0.3 = 30%)
-    graph_store (dict): Residue graphs (protein_graph.load_graph_store); None = no graph input
-    valid_size (float): Proportion of the WHOLE dataset used as validation in each fold (default: 0.1)
-    random_state (int): Seed for the validation carve-out (default: 42)
+    df (pd.DataFrame): Dataset (must contain Protein_ID and Effect).
+    num_folds (int): Number of folds.
+    min_seq_id (float): MMseqs2 identity (0-1) of the homology clusters.
+    valid_size (float): Proportion of the WHOLE dataset used as validation in each fold.
+    random_state (int): Seed of the fold assignment and of the validation carve-out.
+    proteins_of_interest (list): Held out together (default: constants.PROTEINS_OF_INTEREST).
+    cluster_cache_path (str): Optional cache of the cluster mapping (see protein_cluster_groups).
     Returns:
-    fold_train_loaders, fold_valid_loaders, fold_test_loaders (List[DataLoader]): One per fold
+    list of dicts, one per fold: {"fold" (1-based), "train_idx", "valid_idx", "test_idx"
+    (iloc positions), "holds_out_proteins_of_interest" (bool), "proteins_of_interest_in_test"}.
     """
-    encode_categorical_columns(df)
+    if proteins_of_interest is None:
+        proteins_of_interest = list(PROTEINS_OF_INTEREST)
+    groups = protein_cluster_groups(df, protein_col='Protein_ID', min_seq_id=min_seq_id,
+                                    cluster_cache_path=cluster_cache_path).astype(str).to_numpy()
+    poi_mask = df['Protein_ID'].isin(proteins_of_interest).to_numpy()
+    poi_groups = set(groups[poi_mask])
+    groups = np.where(np.isin(groups, list(poi_groups)), "__proteins_of_interest__", groups)
 
-    sgkf = StratifiedGroupKFold(n_splits=num_folds)
-    cluster_groups = protein_cluster_groups(df, protein_col='Protein_ID', min_seq_id=min_seq_id).to_numpy()
-
-    fold_train_loaders, fold_valid_loaders, fold_test_loaders = [], [], []
-    print(f"Generating {num_folds} balanced folds")
-
-    for fold, (train_idx, test_idx) in enumerate(sgkf.split(df, y=df['Effect'], groups=cluster_groups)):
-        # Nested validation split, from this fold's train clusters only
+    sgkf = StratifiedGroupKFold(n_splits=num_folds, shuffle=True, random_state=random_state)
+    folds = []
+    for fold, (train_idx, test_idx) in enumerate(sgkf.split(df, y=df['Effect'], groups=groups), start=1):
         valid_frac_of_train = valid_size / (len(train_idx) / len(df))
         if not 0 < valid_frac_of_train < 1:
-            raise ValueError(f"valid_size={valid_size} does not fit in fold {fold + 1}'s {len(train_idx)} train rows")
+            raise ValueError(f"valid_size={valid_size} does not fit in fold {fold}'s {len(train_idx)} train rows")
         gs_valid = GroupShuffleSplit(n_splits=1, test_size=valid_frac_of_train, random_state=random_state + fold)
-        tr_local, va_local = next(gs_valid.split(train_idx, groups=cluster_groups[train_idx]))
-        valid_idx, train_idx = train_idx[va_local], train_idx[tr_local]
+        tr_local, va_local = next(gs_valid.split(train_idx, groups=groups[train_idx]))
+        poi_in_test = sorted(set(df['Protein_ID'].iloc[test_idx]) & set(proteins_of_interest))
+        folds.append({
+            "fold": fold,
+            "train_idx": train_idx[tr_local],
+            "valid_idx": train_idx[va_local],
+            "test_idx": test_idx,
+            "holds_out_proteins_of_interest": bool(poi_in_test),
+            "proteins_of_interest_in_test": poi_in_test,
+        })
+        part = df.iloc[test_idx]
+        print(f"Fold {fold}/{num_folds}: train {len(tr_local)} | valid {len(va_local)} | test {len(test_idx)} rows, "
+              f"{part['Protein_ID'].nunique()} test proteins, benign {(part['Effect'] == 0).mean():.1%}"
+              + (f" | PROTEINS OF INTEREST HELD OUT: {poi_in_test}" if poi_in_test else ""))
+    absent = [p for p in proteins_of_interest if p not in set(df['Protein_ID'])]
+    if absent:
+        print(f"⚠️ Proteins of interest not in the dataset: {absent}")
+    return folds
 
-        train_df = df.iloc[train_idx]
-        valid_df = df.iloc[valid_idx]
-        test_df = df.iloc[test_idx]
 
-        print(f"\n📊 --- FOLD {fold + 1}/{num_folds} ---")
-        print(f"  - Train: {len(train_df)} | Valid: {len(valid_df)} | Test: {len(test_df)} samples")
-        print(f"  - Unique proteins in Test Set: {test_df['Protein_ID'].nunique()}")
-        print(f"  - Proportion of benign mutations in Test Set:\n{test_df['Effect'].value_counts(normalize=True).to_dict()}")
+def create_dataset_cross_validation(df, num_folds=5, min_seq_id=0.3, graph_store=None, valid_size=0.1, random_state=42,
+                                    proteins_of_interest=None):
+    """DataLoaders of the cross_validation_folds folds (see there). Returns
+    fold_train_loaders, fold_valid_loaders, fold_test_loaders (one per fold) and the
+    fold descriptions (which fold holds the proteins of interest out, test indices...)."""
+    encode_categorical_columns(df)
+    folds = cross_validation_folds(df, num_folds=num_folds, min_seq_id=min_seq_id, valid_size=valid_size,
+                                   random_state=random_state, proteins_of_interest=proteins_of_interest)
+    fold_train_loaders, fold_valid_loaders, fold_test_loaders = [], [], []
+    for f in folds:
+        fold_train_loaders.append(build_loader(df.iloc[f["train_idx"]], shuffle=True, graph_store=graph_store))
+        fold_valid_loaders.append(build_loader(df.iloc[f["valid_idx"]], shuffle=False, graph_store=graph_store))
+        fold_test_loaders.append(build_loader(df.iloc[f["test_idx"]], shuffle=False, graph_store=graph_store))
+    return fold_train_loaders, fold_valid_loaders, fold_test_loaders, folds
 
-        fold_train_loaders.append(build_loader(train_df, shuffle=True, graph_store=graph_store))
-        fold_valid_loaders.append(build_loader(valid_df, shuffle=False, graph_store=graph_store))
-        fold_test_loaders.append(build_loader(test_df, shuffle=False, graph_store=graph_store))
-
-    return fold_train_loaders, fold_valid_loaders, fold_test_loaders
 
 def evaluate_baseline(df, threshold, score_column, label_column='Effect', criterion='low_pathogenic'):
     # 1. NaN cleanup: Filter DF to retain only rows with valid data in both columns

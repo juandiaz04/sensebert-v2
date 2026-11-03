@@ -88,6 +88,7 @@ Pass the downloaded `.pth` file with `--weights` to the validation and inference
 │   ├── split.py                   # Optional: builds and inspects the train/valid/test split without training
 │   ├── train.py                   # Training
 │   ├── cross_validate.py          # K-fold cross-validation
+│   ├── train_v1.py                # SenseBERT V1 (no graph): single split or K-fold + final model
 │   ├── predict.py                 # Inference for a single mutation
 │   └── predict_full_protein.py    # Inference for every possible missense mutation in a protein
 ├── validation/
@@ -183,8 +184,19 @@ python scripts/train.py --input dataset_final.pkl --output results/ [--graphs gr
 
 ```bash
 python scripts/cross_validate.py --input dataset_final.pkl --output results_cv/ --num-folds 5 \
-    --num-epochs 60 --learning-rate 1e-6 --device cuda [--graphs graph_store/]
+    --cv-epochs 60 [--final-epochs 50] --learning-rate 1e-6 --device cuda [--graphs graph_store/]
 ```
+
+The folds group homologous proteins (MMseqs2 clusters), and the proteins of interest (FSHR, TSHR, ADRB2) with their homologs are held out together in one fold, the GPCR fold. Each fold's weights are saved in `results_cv/cross_validation/weights/fold_<k>_best_model.pth`; the GPCR fold's file ends in `_GPCR_heldout`, and `cross_validation/folds.json` lists the test proteins of every fold. After the folds, the final model is trained on 100% of the data for `--final-epochs` epochs (default: the median checkpoint epoch of the folds) and saved in `results_cv/final/weights/final_model.pth`. No data is left to evaluate it, so report the cross-validation metrics (`cross_validation/metrics/cv_summary.csv`) and use the final model for inference. `--skip-final` runs only the cross-validation.
+
+**SenseBERT V1** (no residue graph, no 3D features; `SenseBERT_v1` in `sensebert/model.py`) uses the same splits:
+
+```bash
+python scripts/train_v1.py --input dataset.pkl --output results_v1/ --device cuda
+python scripts/train_v1.py --input dataset.pkl --output results_v1_cv/ --device cuda --cv 5 --cv-epochs 100 [--final-epochs 40]
+```
+
+Without `--cv` it trains one train/validation/test split. With `--cv K` it saves the fold weights and the final model as `cross_validate.py` does.
 
 ## Validation
 

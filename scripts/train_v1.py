@@ -31,6 +31,22 @@ or reported metrics that did not correspond to unseen data:
      unweighted BCE) plus thresholded ones at 0.5 and at the validation threshold
      (F1 per class, macro-F1, MCC, balanced accuracy, confusion matrix).
 
+Two modes:
+  - Single split (--cv 0, default): train / validation / test, as described above.
+    Weights: <output>/weights/best_model.pth.
+  - Cross-validation + final model (--cv K):
+      1. K folds of homology clusters (utils.cross_validation_folds, shared with the V2
+         cross_validate.py), with every protein of interest (FSHR, TSHR, ADRB2) held
+         out together in ONE fold, the "GPCR fold". Up to --cv-epochs epochs per fold
+         with early stopping on the fold validation. Weights:
+         <output>/cross_validation/weights/fold_<k>_best_model.pth, with the suffix
+         _GPCR_heldout on the GPCR fold (also in cross_validation/folds.json, the
+         metrics tables and the checkpoint).
+      2. Final model on 100% of the data for --final-epochs epochs (default: median
+         best epoch of the folds) -- no validation or test is left, so its expected
+         performance is the cross-validation one; its decision threshold is the median
+         of the folds' validation thresholds. Weights: <output>/final/weights/final_model.pth.
+
 Datasets of both pipelines are accepted (tfg_juan_diaz create_dataset.py or
 scripts/create_dataset.py of this repository). Required columns: Protein_ID,
 Nomenclature, Effect, Sequence_Window, esm_embedding, esm_score_raw,
@@ -39,7 +55,8 @@ Distance_to_Nearest_PTM, Nearest_PTM, Domain_Affected, Localization_Affected, Ph
 Usage:
 ```
 python scripts/train_v1.py --input dataset.pkl --output results_v1/ --device cuda
-python scripts/train_v1.py --input dataset.pkl --output results_v1_cv/ --device cuda --cv 5
+python scripts/train_v1.py --input dataset.pkl --output results_v1_cv/ --device cuda --cv 5 \
+    --cv-epochs 100 [--final-epochs 40]
 ```
 """
 
@@ -63,14 +80,13 @@ from sklearn.metrics import (
     average_precision_score, balanced_accuracy_score, brier_score_loss, confusion_matrix, f1_score,
     matthews_corrcoef, precision_recall_curve, precision_score, recall_score, roc_auc_score, roc_curve,
 )
-from sklearn.model_selection import GroupShuffleSplit, StratifiedGroupKFold
 from sklearn.tree import DecisionTreeRegressor, plot_tree
 
 from sensebert.constants import PROTEINS_OF_INTEREST, VOCAB_DOMAIN, VOCAB_LOCALIZATION, VOCAB_PTM
 from sensebert.model import SenseBERT_v1, build_loader_v1, v1_input_stats, v1_vocab_sizes
 from sensebert.utils import (
-    assign_keyword, clean_null_values, encode_categorical_columns, find_balanced_protein_split,
-    protein_cluster_groups,
+    assign_keyword, clean_null_values, cross_validation_folds, encode_categorical_columns,
+    find_balanced_protein_split,
 )
 
 REQUIRED_COLUMNS = ["Protein_ID", "Nomenclature", "Effect", "Sequence_Window", "esm_embedding", "esm_score_raw",
@@ -172,12 +188,12 @@ def compute_metrics(labels, probs, threshold):
     return out
 
 
-def fit(model, train_loader, valid_loader, criterion, optimizer, device, args, log_prefix=""):
-    """Trains with early stopping on validation AUPRC (evaluated every epoch). Returns
-    the best state_dict, its epoch and the per-epoch history."""
+def fit(model, train_loader, valid_loader, criterion, optimizer, device, args, num_epochs, log_prefix=""):
+    """Trains up to `num_epochs` epochs with early stopping on validation AUPRC (evaluated
+    every epoch). Returns the best state_dict, its epoch and the per-epoch history."""
     best_state, best_epoch, best_auprc, waited = None, -1, -np.inf, 0
     history = []
-    for epoch in range(1, args.num_epochs + 1):
+    for epoch in range(1, num_epochs + 1):
         train_loss = train_one_epoch(model, train_loader, criterion, optimizer, device, args.decor_weight, args.grad_clip)
         labels, probs, _ = predict(model, valid_loader, device)
         val = compute_metrics(labels, probs, 0.5)
@@ -259,16 +275,8 @@ def save_explainability_trees(test_df, concepts, out_dir, tag=""):
         plt.close()
 
 
-def run_split(train_df, valid_df, test_df, args, out_dir, split_meta, tag="", log_prefix=""):
-    """Trains on train, selects checkpoint and threshold on valid, evaluates test once."""
-    set_seed(args.seed)
-    device = args.device
-    os.makedirs(os.path.join(out_dir, "weights"), exist_ok=True)
-
-    train_loader = build_loader_v1(train_df, shuffle=True, batch_size=args.batch_size)
-    valid_loader = build_loader_v1(valid_df, shuffle=False, batch_size=args.batch_size)
-    test_loader = build_loader_v1(test_df, shuffle=False, batch_size=args.batch_size)
-
+def new_model(train_df, args):
+    """Fresh SenseBERT_v1 (statistics fit on `train_df` only), its config, optimizer and loss."""
     _, _, _, vocab_size = v1_vocab_sizes()
     config = {
         "esm_dim": int(np.asarray(train_df["esm_embedding"].iloc[0]).shape[0]),
@@ -277,13 +285,30 @@ def run_split(train_df, valid_df, test_df, args, out_dir, split_meta, tag="", lo
         "d_model": args.d_model, "nhead": args.nhead, "num_layers": args.num_layers,
         "dropout": args.dropout, "slot_embedding": not args.no_slot_embedding,
     }
-    model = SenseBERT_v1(**config, **v1_input_stats(train_df)).to(device)  # train-only statistics
-
+    model = SenseBERT_v1(**config, **v1_input_stats(train_df)).to(args.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay)
     n_benign, n_pathogenic = int((train_df["Effect"] == 0).sum()), int((train_df["Effect"] == 1).sum())
-    criterion = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([n_benign / max(n_pathogenic, 1)], device=device))
+    criterion = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([n_benign / max(n_pathogenic, 1)], device=args.device))
+    return model, config, optimizer, criterion
 
-    best_state, best_epoch, history = fit(model, train_loader, valid_loader, criterion, optimizer, device, args, log_prefix)
+
+VOCAB_META = {"localization": VOCAB_LOCALIZATION, "domain": VOCAB_DOMAIN, "ptm": VOCAB_PTM}
+
+
+def run_split(train_df, valid_df, test_df, args, out_dir, split_meta, num_epochs, weights_path, tag="", log_prefix=""):
+    """Trains on train (up to `num_epochs`, early stopping on valid), selects checkpoint and
+    threshold on valid, evaluates test once. Returns {"test": metrics, "best_epoch", "threshold"}."""
+    set_seed(args.seed)
+    device = args.device
+    os.makedirs(os.path.dirname(weights_path), exist_ok=True)
+
+    train_loader = build_loader_v1(train_df, shuffle=True, batch_size=args.batch_size)
+    valid_loader = build_loader_v1(valid_df, shuffle=False, batch_size=args.batch_size)
+    test_loader = build_loader_v1(test_df, shuffle=False, batch_size=args.batch_size)
+
+    model, config, optimizer, criterion = new_model(train_df, args)  # train-only statistics
+    best_state, best_epoch, history = fit(model, train_loader, valid_loader, criterion, optimizer, device, args,
+                                          num_epochs, log_prefix)
     history.to_csv(os.path.join(out_dir, f"history{tag}.csv"), index=False)
     model.load_state_dict(best_state)
 
@@ -297,10 +322,8 @@ def run_split(train_df, valid_df, test_df, args, out_dir, split_meta, tag="", lo
     test_metrics = {"at_0.5": compute_metrics(test_labels, test_probs, 0.5),
                     "at_valid_threshold": compute_metrics(test_labels, test_probs, threshold)}
 
-    checkpoint = {"state_dict": model.state_dict(), "config": config, "best_epoch": best_epoch,
-                  "threshold": threshold, "vocab": {"localization": VOCAB_LOCALIZATION, "domain": VOCAB_DOMAIN,
-                                                    "ptm": VOCAB_PTM}, **split_meta}
-    torch.save(checkpoint, os.path.join(out_dir, "weights", f"best_model{tag}.pth"))
+    torch.save({"state_dict": model.state_dict(), "config": config, "best_epoch": best_epoch,
+                "threshold": threshold, "vocab": VOCAB_META, **split_meta}, weights_path)
 
     preds = test_df[["Protein_ID", "Nomenclature", "Effect"]].copy()
     preds["sensebert_v1_score"] = test_probs
@@ -321,7 +344,22 @@ def run_split(train_df, valid_df, test_df, args, out_dir, split_meta, tag="", lo
           f"AUROC {m['auroc']:.4f} | AUPRC {m['auprc']:.4f} (random {m['prevalence_pathogenic']:.3f}) | "
           f"Spearman {m['spearman']:.4f} | macro-F1 {m['macro_f1']:.4f} | F1 benign {m['f1_benign']:.4f} | "
           f"F1 pathogenic {m['f1_pathogenic']:.4f} | MCC {m['mcc']:.4f}")
-    return test_metrics
+    return {"test": test_metrics, "best_epoch": best_epoch, "threshold": threshold}
+
+
+def train_final(df, args, num_epochs, threshold, weights_path, extra_meta):
+    """Final model on 100% of the data: fixed number of epochs (no data is left for early
+    stopping), statistics fit on all of it, threshold taken from cross-validation."""
+    set_seed(args.seed)
+    os.makedirs(os.path.dirname(weights_path), exist_ok=True)
+    loader = build_loader_v1(df, shuffle=True, batch_size=args.batch_size)
+    model, config, optimizer, criterion = new_model(df, args)
+    for epoch in range(1, num_epochs + 1):
+        loss = train_one_epoch(model, loader, criterion, optimizer, args.device, args.decor_weight, args.grad_clip)
+        print(f"[final] Epoch {epoch:3d}/{num_epochs} | train loss {loss:.4f}")
+    torch.save({"state_dict": model.state_dict(), "config": config, "threshold": threshold, "vocab": VOCAB_META,
+                "trained_on_all_data": True, "final_epochs": num_epochs, **extra_meta}, weights_path)
+    print(f"Final model saved to {weights_path}")
 
 
 # -----------------------------------------------------------------------------
@@ -358,12 +396,6 @@ def describe(name, part):
           f"benign {(part['Effect'] == 0).mean():.1%}")
 
 
-def nested_valid_split(train_idx, groups, valid_frac_of_train, seed):
-    gs = GroupShuffleSplit(n_splits=1, test_size=valid_frac_of_train, random_state=seed)
-    tr, va = next(gs.split(train_idx, groups=groups[train_idx]))
-    return train_idx[tr], train_idx[va]
-
-
 def make_output_dir(base):
     base = base.rstrip("/\\")
     out, i = base, 0
@@ -374,12 +406,79 @@ def make_output_dir(base):
     return out
 
 
+def run_cross_validation(df, args, out_dir, proteins_of_interest):
+    """K folds (GPCR fold included), then the final model on 100% of the data."""
+    cv_dir = os.path.join(out_dir, "cross_validation")
+    os.makedirs(cv_dir, exist_ok=True)
+    folds = cross_validation_folds(df, num_folds=args.cv, min_seq_id=args.min_seq_id, valid_size=args.valid_size,
+                                   random_state=args.seed, proteins_of_interest=proteins_of_interest,
+                                   cluster_cache_path=args.cluster_cache)
+    gpcr_folds = [f["fold"] for f in folds if f["holds_out_proteins_of_interest"]]
+    with open(os.path.join(cv_dir, "folds.json"), "w") as fh:
+        json.dump({"gpcr_fold": gpcr_folds[0] if len(gpcr_folds) == 1 else gpcr_folds,
+                   "proteins_of_interest": proteins_of_interest,
+                   "folds": [{"fold": f["fold"], "holds_out_proteins_of_interest": f["holds_out_proteins_of_interest"],
+                              "proteins_of_interest_in_test": f["proteins_of_interest_in_test"],
+                              "n_train": int(len(f["train_idx"])), "n_valid": int(len(f["valid_idx"])),
+                              "n_test": int(len(f["test_idx"])),
+                              "test_proteins": sorted(df["Protein_ID"].iloc[f["test_idx"]].unique())} for f in folds]},
+                  fh, indent=2)
+    print(f"GPCR fold (proteins of interest held out of train): {gpcr_folds}")
+
+    rows, best_epochs, thresholds = [], [], []
+    for f in folds:
+        fold, is_gpcr = f["fold"], f["holds_out_proteins_of_interest"]
+        print(f"\n{'=' * 60}\nFOLD {fold}/{args.cv}" + ("  (GPCR fold: proteins of interest held out)" if is_gpcr else "")
+              + f"\n{'=' * 60}")
+        parts = [df.iloc[f[k]].reset_index(drop=True) for k in ("train_idx", "valid_idx", "test_idx")]
+        for name, part in zip(("train", "valid", "test"), parts):
+            describe(name, part)
+        split_meta = {"min_seq_id": args.min_seq_id, "cv_folds": args.cv, "cv_fold": fold, "seed": args.seed,
+                      "valid_size": args.valid_size, "holds_out_proteins_of_interest": is_gpcr,
+                      "proteins_of_interest_in_test": f["proteins_of_interest_in_test"],
+                      "test_proteins": sorted(parts[2]["Protein_ID"].unique())}
+        weights_path = os.path.join(cv_dir, "weights",
+                                    f"fold_{fold}_best_model" + ("_GPCR_heldout" if is_gpcr else "") + ".pth")
+        result = run_split(*parts, args, cv_dir, split_meta, args.cv_epochs, weights_path,
+                           tag=f"_fold{fold}", log_prefix=f"[fold {fold}] ")
+        best_epochs.append(result["best_epoch"])
+        thresholds.append(result["threshold"])
+        rows.append({"fold": fold, "gpcr_fold": is_gpcr, "best_epoch": result["best_epoch"],
+                     **result["test"]["at_valid_threshold"],
+                     **{f"{k}@0.5": v for k, v in result["test"]["at_0.5"].items()
+                        if k in ("f1_benign", "f1_pathogenic", "macro_f1", "mcc", "balanced_accuracy")}})
+
+    per_fold = pd.DataFrame(rows)
+    per_fold.to_csv(os.path.join(cv_dir, "cv_metrics_per_fold.csv"), index=False)
+    numeric = per_fold.drop(columns=["fold", "gpcr_fold", "threshold", "n", "tn", "fp", "fn", "tp"])
+    summary = pd.DataFrame({"mean": numeric.mean(), "sd": numeric.std(ddof=1)})
+    summary.to_csv(os.path.join(cv_dir, "cv_metrics_summary.csv"))
+    print(f"\nCross-validation (test folds, mean ± sd; GPCR fold: {gpcr_folds}):")
+    for metric, row in summary.iterrows():
+        print(f"  {metric:28s} {row['mean']:.4f} ± {row['sd']:.4f}")
+
+    if args.skip_final:
+        return
+    final_epochs = args.final_epochs or max(1, int(np.median(best_epochs)))
+    final_threshold = float(np.median(thresholds))
+    print(f"\n{'=' * 60}\nFINAL MODEL on 100% of the data ({len(df)} mutations), {final_epochs} epochs"
+          + ("" if args.final_epochs else f" (median best epoch of the folds: {best_epochs})")
+          + f", threshold {final_threshold:.3f} (median of the folds' validation thresholds)\n{'=' * 60}")
+    train_final(df, args, final_epochs, final_threshold, os.path.join(out_dir, "final", "weights", "final_model.pth"),
+                {"cv_best_epochs": best_epochs, "cv_thresholds": thresholds, "gpcr_fold": gpcr_folds,
+                 "min_seq_id": args.min_seq_id, "proteins_of_interest": proteins_of_interest, "seed": args.seed})
+
+
 def main():
     parser = argparse.ArgumentParser(description="Train SenseBERT V1 (no residue graph) with a leakage-free evaluation")
     parser.add_argument("-i", "--input", required=True, help="Dataset pickle (TFG or this repository's create_dataset.py)")
     parser.add_argument("-o", "--output", required=True, help="Output directory (a _1, _2... suffix is added if it exists)")
     parser.add_argument("-d", "--device", choices=["cuda", "cpu"], default="cpu")
-    parser.add_argument("-n", "--num-epochs", type=int, default=100, help="Maximum epochs (early stopping usually ends sooner)")
+    parser.add_argument("-n", "--num-epochs", type=int, default=100, help="Single-split mode: maximum epochs (early stopping usually ends sooner)")
+    parser.add_argument("--cv", type=int, default=0, help="K-fold cross-validation over homology clusters + final model on 100%% of the data, instead of a single split (0 = off)")
+    parser.add_argument("--cv-epochs", type=int, default=100, help="Cross-validation: maximum epochs per fold (early stopping on the fold validation)")
+    parser.add_argument("--final-epochs", type=int, default=None, help="Cross-validation: epochs of the final model on 100%% of the data (default: median best epoch of the folds)")
+    parser.add_argument("--skip-final", action="store_true", help="Cross-validation only, no final model")
     parser.add_argument("-lr", "--learning-rate", type=float, default=1e-4)
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--batch-size", type=int, default=128)
@@ -392,12 +491,11 @@ def main():
     parser.add_argument("--num-layers", type=int, default=3)
     parser.add_argument("--dropout", type=float, default=0.2)
     parser.add_argument("--no-slot-embedding", action="store_true", help="Reproduce the TFG model exactly (no per-token position embedding)")
-    parser.add_argument("--test-size", type=float, default=0.2)
-    parser.add_argument("--valid-size", type=float, default=0.1, help="Fraction of the WHOLE dataset used as validation")
+    parser.add_argument("--test-size", type=float, default=0.2, help="Single-split mode: fraction of the data in test")
+    parser.add_argument("--valid-size", type=float, default=0.1, help="Fraction of the WHOLE dataset used as validation (in each fold with --cv)")
     parser.add_argument("--min-seq-id", type=float, default=0.3, help="MMseqs2 identity for the homology clusters (0-1)")
     parser.add_argument("--cluster-cache", default=None, help="CSV cache of the homology clusters (default: protein_clusters_id<NN>.csv in the working directory)")
-    parser.add_argument("--proteins-of-interest", nargs="+", default=None, help=f"Held out in test with their homologs (default: {PROTEINS_OF_INTEREST})")
-    parser.add_argument("--cv", type=int, default=0, help="K-fold cross-validation over homology clusters instead of a single split (0 = off)")
+    parser.add_argument("--proteins-of-interest", nargs="+", default=None, help=f"Held out, with their homologs, in test (single split) or together in one fold (--cv) (default: {PROTEINS_OF_INTEREST})")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--trees", action="store_true", help="Also save the explainability tree of every concept neuron")
     args = parser.parse_args()
@@ -410,51 +508,25 @@ def main():
     df = load_dataset(args.input, args.device)
     benign_prop = float((df["Effect"] == 0).mean())
     print(f"Dataset: {len(df)} mutations, {df['Protein_ID'].nunique()} proteins, benign {benign_prop:.1%}")
+    proteins_of_interest = args.proteins_of_interest or list(PROTEINS_OF_INTEREST)
 
-    if args.cv == 0:
-        proteins_of_interest = args.proteins_of_interest or list(PROTEINS_OF_INTEREST)
-        # Test and validation keep the dataset's benign proportion (target_benign_prop)
-        train_idx, valid_idx, test_idx, _ = find_balanced_protein_split(
-            df, test_size=args.test_size, valid_size=args.valid_size, random_state=args.seed,
-            target_benign_prop=benign_prop, min_benign_prop=0.0, min_seq_id=args.min_seq_id,
-            proteins_of_interest=proteins_of_interest, cluster_cache_path=args.cluster_cache,
-        )
-        parts = [df.iloc[idx].reset_index(drop=True) for idx in (train_idx, valid_idx, test_idx)]
-        for name, part in zip(("train", "valid", "test"), parts):
-            describe(name, part)
-        split_meta = {"min_seq_id": args.min_seq_id, "test_size": args.test_size, "valid_size": args.valid_size,
-                      "proteins_of_interest": proteins_of_interest, "seed": args.seed,
-                      "test_proteins": sorted(parts[2]["Protein_ID"].unique())}
-        run_split(*parts, args, out_dir, split_meta)
+    if args.cv:
+        run_cross_validation(df, args, out_dir, proteins_of_interest)
         return
 
-    # K-fold cross-validation: folds of homology clusters, stratified by label; inside
-    # each fold a validation split is carved out of the TRAIN clusters only
-    groups = protein_cluster_groups(df, min_seq_id=args.min_seq_id, cluster_cache_path=args.cluster_cache).to_numpy()
-    sgkf = StratifiedGroupKFold(n_splits=args.cv, shuffle=True, random_state=args.seed)
-    rows = []
-    for fold, (train_idx, test_idx) in enumerate(sgkf.split(df, y=df["Effect"], groups=groups), start=1):
-        print(f"\n{'=' * 60}\nFOLD {fold}/{args.cv}\n{'=' * 60}")
-        valid_frac = args.valid_size / (len(train_idx) / len(df))
-        train_idx, valid_idx = nested_valid_split(train_idx, groups, valid_frac, args.seed + fold)
-        parts = [df.iloc[idx].reset_index(drop=True) for idx in (train_idx, valid_idx, test_idx)]
-        for name, part in zip(("train", "valid", "test"), parts):
-            describe(name, part)
-        split_meta = {"min_seq_id": args.min_seq_id, "cv_folds": args.cv, "fold": fold, "seed": args.seed,
-                      "valid_size": args.valid_size, "test_proteins": sorted(parts[2]["Protein_ID"].unique())}
-        metrics = run_split(*parts, args, out_dir, split_meta, tag=f"_fold{fold}", log_prefix=f"[fold {fold}] ")
-        rows.append({"fold": fold, **{f"{k}": v for k, v in metrics["at_valid_threshold"].items()},
-                     **{f"{k}@0.5": v for k, v in metrics["at_0.5"].items()
-                        if k in ("f1_benign", "f1_pathogenic", "macro_f1", "mcc", "balanced_accuracy")}})
-
-    per_fold = pd.DataFrame(rows)
-    per_fold.to_csv(os.path.join(out_dir, "cv_metrics_per_fold.csv"), index=False)
-    numeric = per_fold.drop(columns=["fold", "threshold", "n", "tn", "fp", "fn", "tp"])
-    summary = pd.DataFrame({"mean": numeric.mean(), "sd": numeric.std(ddof=1)})
-    summary.to_csv(os.path.join(out_dir, "cv_metrics_summary.csv"))
-    print("\nCross-validation (test folds, mean ± sd):")
-    for metric, row in summary.iterrows():
-        print(f"  {metric:28s} {row['mean']:.4f} ± {row['sd']:.4f}")
+    # Single split. Test and validation keep the dataset's benign proportion (target_benign_prop)
+    train_idx, valid_idx, test_idx, _ = find_balanced_protein_split(
+        df, test_size=args.test_size, valid_size=args.valid_size, random_state=args.seed,
+        target_benign_prop=benign_prop, min_benign_prop=0.0, min_seq_id=args.min_seq_id,
+        proteins_of_interest=proteins_of_interest, cluster_cache_path=args.cluster_cache,
+    )
+    parts = [df.iloc[idx].reset_index(drop=True) for idx in (train_idx, valid_idx, test_idx)]
+    for name, part in zip(("train", "valid", "test"), parts):
+        describe(name, part)
+    split_meta = {"min_seq_id": args.min_seq_id, "test_size": args.test_size, "valid_size": args.valid_size,
+                  "proteins_of_interest": proteins_of_interest, "seed": args.seed,
+                  "test_proteins": sorted(parts[2]["Protein_ID"].unique())}
+    run_split(*parts, args, out_dir, split_meta, args.num_epochs, os.path.join(out_dir, "weights", "best_model.pth"))
 
 
 if __name__ == "__main__":
