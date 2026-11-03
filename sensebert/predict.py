@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import requests
+from sensebert import http_cache
 import torch
 import esm
 from scipy.spatial.distance import mahalanobis # Criterion to consider your variant as more pathogenic than X%
@@ -13,7 +14,7 @@ from torch import nn
 import contextlib
 
 
-from sensebert.model import SenseBERT
+from sensebert.model import SenseBERT, free_objective_of
 from sensebert.utils import assign_keyword, evaluate_model, MutationEffectDataset, compute_esm_score_stats, vocab_mapping, categorical_vocab_size
 from sensebert.create_dataset import choose_structure, load_structure, download_uniprot_features, esm_residue_outputs
 from sensebert.protein_graph import residue_3d_values, build_protein_graph, sequence_window
@@ -83,7 +84,7 @@ def fetch_uniprot_data(protein_input):
         url = f"https://rest.uniprot.org/uniprotkb/{protein_input}.json"
         
     # Raises error if string is not valid or data does not exist in UniProt
-    res = requests.get(url)
+    res = http_cache.get(url)
     if res.status_code != 200:
         print(f"Error fetching UniProt data for input: {protein_input}")
         sys.exit(1)
@@ -342,7 +343,8 @@ def main():
 
     # Model inicialization and inference
     print("Loading SenseBERT with training weights")
-    sense_model = SenseBERT(esm_dim=target_dim, total_vocab_size=target_vocab_size, use_graph=uses_graph)
+    sense_model = SenseBERT(esm_dim=target_dim, total_vocab_size=target_vocab_size, use_graph=uses_graph,
+                            free_objective=free_objective_of(state_dict))
     sense_model.load_state_dict(state_dict)
     sense_model.eval().to(device)
     print("Model ready for inference")

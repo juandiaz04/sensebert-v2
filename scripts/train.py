@@ -30,7 +30,7 @@ from sklearn.model_selection import train_test_split, GroupShuffleSplit
 from tqdm import tqdm
 import numpy as np
 from sensebert.utils import *
-from sensebert.model import SenseBERT, MutationEffectDataset, TOKEN_GROUP_NAMES
+from sensebert.model import SenseBERT, MutationEffectDataset, TOKEN_GROUP_NAMES, FREE_OBJECTIVES
 from sensebert.protein_graph import load_graph_store
 from sensebert.constants import AA_TO_IDX, VOCAB_DOMAIN, VOCAB_PTM, VOCAB_LOCALIZATION, PROTEINS_OF_INTEREST
 from scipy.stats import spearmanr
@@ -70,6 +70,8 @@ def training_loop():
     parser.add_argument('--min-seq-id', type=float, default=0.3, help='Minimum sequence identity (0-1) for grouping homologous proteins on the same side of the split (default: 0.3 = 30%%)')
     parser.add_argument('--drop-tokens', nargs='*', default=[], choices=TOKEN_GROUP_NAMES, help='Ablation: input token groups the model is trained (and later evaluated) without, e.g. --drop-tokens window ptm_type ptm_distance')
     parser.add_argument('--graphs', type=str, default=None, help='Residue graph store directory (compute_protein_graph.py). If given, SenseBERT also encodes the 3D neighbourhood of each mutation; if omitted, the model is trained without it')
+    parser.add_argument('--free-objective', type=str, default='recon', choices=FREE_OBJECTIVES, help='Objective of the free concept neurons: recon (regress the 4 structural descriptors), mlm (recover a masked context token, self-supervised) or none (only the batch penalties; ablation) (default: recon)')
+    parser.add_argument('--mlm-prob', type=float, default=0.5, help='With --free-objective mlm: fraction of each training batch with one masked context token (default: 0.5)')
 
     args = parser.parse_args()
     input_path = args.input
@@ -128,6 +130,7 @@ def training_loop():
         recon_mean=recon_mean, recon_std=recon_std, **input_stats,
         use_graph=graph_store is not None, graph_3d_mean=graph_3d_mean, graph_3d_std=graph_3d_std,
         dropped_tokens=args.drop_tokens,
+        free_objective=args.free_objective, mlm_prob=args.mlm_prob,
     )
     if args.drop_tokens:
         print(f"Ablation: training WITHOUT the input token group(s) {args.drop_tokens}")
@@ -152,6 +155,8 @@ def training_loop():
         'ptm_mapping': ptm_mapping,
         'use_graph': graph_store is not None,
         'dropped_tokens': list(args.drop_tokens),  # informative; the model applies it from its token_drop_mask buffer
+        'free_objective': args.free_objective,  # informative; loaders read it from the weights (model.free_objective_of)
+        'mlm_prob': args.mlm_prob,
         # Everything valid_binary.py needs to rebuild exactly this split
         'min_seq_id': args.min_seq_id,
         'test_size': test_size,

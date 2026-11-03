@@ -19,9 +19,30 @@ import numpy as np
 
 from sensebert.constants import (
     BLOSUM62_MATRIX, PHYSICAL_PROPERTIES, GRAPH_MAX_HOPS, GRAPH_MAX_NODES, GRAPH_SEQ_OFFSET_CLIP,
-    SEQUENCE_WINDOW_SIZE,
+    SEQUENCE_WINDOW_SIZE, AA_TO_IDX, VOCAB_DOMAIN, VOCAB_LOCALIZATION, VOCAB_PTM,
 )
-from sensebert.protein_graph import extract_neighborhood, NUM_ANNOT_COLS, NUM_3D_COLS, NUM_EDGE_FEATURES
+from sensebert.protein_graph import extract_neighborhood, NUM_ANNOT_COLS, NUM_3D_COLS, NUM_EDGE_FEATURES, PAD_AA
+
+# Training objective of the "free" concept neurons (the ones that do not feed the binary head):
+#   recon -- regress the 4 structural descriptors of the WT residue (closeness, betweenness,
+#            salt bridge, interface). Note these are also model inputs (WT token, graph nodes).
+#   mlm   -- self-supervised: one context token is masked and the free neurons must recover
+#            it (masked language modeling). No external tool or label is involved.
+#   none  -- no own objective: only the batch-level penalties of utils.loss_fn (ablation).
+FREE_OBJECTIVES = ["recon", "mlm", "none"]
+
+# Ignore index of the MLM targets (samples without a masked token)
+MLM_IGNORE_INDEX = -100
+
+
+def free_objective_of(state_dict):
+    """Free-neuron objective a checkpoint was trained with, read from its weights, so the
+    scripts that load a checkpoint rebuild the same heads (older checkpoints -> 'recon')."""
+    if any(k.startswith("mlm_head.") for k in state_dict):
+        return "mlm"
+    if any(k.startswith("reconstruction_head.") for k in state_dict):
+        return "recon"
+    return "none"
 
 
 class MutationEffectDataset(torch.utils.data.Dataset):
@@ -281,11 +302,19 @@ class SenseBERT(nn.Module):
         graph_num_layers=2,
         graph_max_hops=GRAPH_MAX_HOPS,
         dropped_tokens=None,
+        free_objective="recon",
+        mlm_prob=0.5,
     ):
         super().__init__()
         self.d_model = d_model
         self._esm_dim = esm_dim
         self._total_vocab_size = total_vocab_size
+        if free_objective not in FREE_OBJECTIVES:
+            raise ValueError(f"Unknown free_objective {free_objective!r}; valid: {FREE_OBJECTIVES}")
+        self.free_objective = free_objective
+        self.mlm_prob = mlm_prob
+        self.window_size = window_size
+        self.num_amino_acids = num_amino_acids
 
         assert binary_concept_dim <= concept_dim, "binary_concept_dim no puede superar concept_dim"
         self.concept_dim = concept_dim
@@ -475,15 +504,28 @@ class SenseBERT(nn.Module):
         # "how pathogenic" -- e.g. mechanism-related structure.
         self.output_layer = nn.Linear(binary_concept_dim, 1)
 
-        if self.free_concept_dim > 0:
+        self.reconstruction_head = None
+        self.mlm_head = None
+        if self.free_concept_dim > 0 and free_objective == "recon":
             self.reconstruction_head = nn.Sequential(
                 nn.Linear(self.free_concept_dim, self.free_concept_dim * 2),
                 nn.GELU(),
                 # Targets: closeness_3d, betweenness_3d, salt_bridge_3d, is_interface_3d
                 nn.Linear(self.free_concept_dim * 2, 4),
             )
-        else:
-            self.reconstruction_head = None
+        elif self.free_concept_dim > 0 and free_objective == "mlm":
+            # Masked token: replaces the embedding of the token to recover (before the slot
+            # embedding is added, so the encoder still knows WHICH slot is masked).
+            self.mask_token = nn.Parameter(torch.zeros(1, 1, d_model))
+            nn.init.normal_(self.mask_token, std=0.02)
+            # Input: the free neurons + one-hot of the masked slot (the question being asked).
+            # Output: one shared label space = categorical vocabulary (domain / PTM type,
+            # global indices) followed by the amino acids (window residues).
+            self.mlm_head = nn.Sequential(
+                nn.Linear(self.free_concept_dim + self.num_tokens, self.free_concept_dim * 4),
+                nn.GELU(),
+                nn.Linear(self.free_concept_dim * 4, total_vocab_size + num_amino_acids),
+            )
 
     def esm_dim(self):
         return self._esm_dim
@@ -552,6 +594,46 @@ class SenseBERT(nn.Module):
         x3d = torch.where(missing, torch.zeros_like(x3d), x3d)
         return x3d, missing.float()
 
+    def sample_mlm_targets(self, domain_label, ptm_type, sequence_window):
+        """Picks, for a random `mlm_prob` fraction of the batch, ONE context token to mask.
+        Candidates: the domain and PTM-type tokens (when known, index > 0) and the window
+        residues other than the mutated position (which is also the WT token) and padding.
+        Localization is not a candidate: the membrane topology of every graph node already
+        gives it away. Returns ([B] masked slot, -1 = none; [B] target in the head's label
+        space, MLM_IGNORE_INDEX = none)."""
+        B, device = domain_label.size(0), domain_label.device
+        groups = token_group_indices(self.window_size)
+        center = self.window_size // 2
+
+        candidates = torch.zeros(B, self.num_tokens, dtype=torch.bool, device=device)
+        candidates[:, groups["domain"][0]] = domain_label > 0
+        candidates[:, groups["ptm_type"][0]] = ptm_type > 0
+        window_slots = torch.tensor(groups["window"], device=device)
+        known_window = sequence_window != PAD_AA
+        known_window[:, center] = False
+        candidates[:, window_slots] = known_window
+        candidates &= ~self.token_drop_mask.unsqueeze(0)  # never ask for an ablated token
+
+        # Each available GROUP (domain, PTM type, window) is equally likely, then a uniform
+        # position inside the window: a plain uniform choice over the 20 window slots + 2
+        # categorical ones would ask for an amino acid ~90% of the time, the easiest target
+        # to recover from the ESM embedding alone. A sample is masked with prob mlm_prob.
+        weights = candidates.float()
+        weights[:, window_slots] /= weights[:, window_slots].sum(dim=1, keepdim=True).clamp(min=1.0)
+        has_candidate = candidates.any(dim=1)
+        weights[~has_candidate, 0] = 1.0  # placeholder row for multinomial, deselected below
+        slot = torch.multinomial(weights, 1).squeeze(1)
+        selected = has_candidate & (torch.rand(B, device=device) < self.mlm_prob)
+        slot = torch.where(selected, slot, torch.full_like(slot, -1))
+
+        # Target in the shared label space: categorical vocabulary, then amino acids
+        window_pos = (slot - groups["window"][0]).clamp(0, self.window_size - 1)
+        aa_target = self._total_vocab_size + sequence_window.gather(1, window_pos.unsqueeze(1)).squeeze(1)
+        target = torch.where(slot == groups["domain"][0], domain_label, aa_target)
+        target = torch.where(slot == groups["ptm_type"][0], ptm_type, target)
+        target = torch.where(selected, target, torch.full_like(target, MLM_IGNORE_INDEX))
+        return slot, target
+
     def forward(
         self,
         esm_repr,
@@ -616,6 +698,23 @@ class SenseBERT(nn.Module):
 
         if bert_input.size(1) != self.num_tokens:
             raise ValueError(f"Expected {self.num_tokens} input tokens (window_size={self.num_tokens - 8}), got {bert_input.size(1)}")
+
+        # MLM objective of the free neurons: only while training (evaluation and inference
+        # always see the full, unmasked input)
+        mlm_slot = mlm_target = None
+        if self.mlm_head is not None and self.training and self.mlm_prob > 0:
+            mlm_slot, mlm_target = self.sample_mlm_targets(domain_label, ptm_type, sequence_window)
+            masked = F.one_hot(mlm_slot.clamp(min=0), self.num_tokens).bool() & (mlm_slot >= 0).unsqueeze(1)
+            bert_input = torch.where(masked.unsqueeze(-1), self.mask_token.expand_as(bert_input), bert_input)
+            # A masked window residue is also hidden in the residue graph, where the node at
+            # the same sequence offset would otherwise give its amino acid away
+            if graph is not None and self.graph_encoder is not None:
+                offset = mlm_slot - token_group_indices(self.window_size)["window"][0] - self.window_size // 2
+                is_window = mlm_slot >= token_group_indices(self.window_size)["window"][0]
+                node_offset = graph["seq_off"].long() - self.graph_encoder.offset_clip
+                hide = is_window.unsqueeze(1) & (node_offset == offset.unsqueeze(1))
+                graph = {**graph, "aa": torch.where(hide, torch.full_like(graph["aa"], PAD_AA), graph["aa"])}
+
         bert_input = bert_input + self.slot_embedding
 
         # True = ignore as key: dropped token groups (ablations) and, below, graph padding
@@ -653,6 +752,12 @@ class SenseBERT(nn.Module):
             # it per element, so unknown values send no gradient through reconstruction.
             raw_recon_target = wt_features_3d
             recon_target = (raw_recon_target - self.recon_mean) / self.recon_std
+        elif mlm_target is not None:
+            # Classification instead of regression: recon_target is then a LongTensor of
+            # class indices (MLM_IGNORE_INDEX = nothing masked), utils.loss_fn tells them apart
+            slot_onehot = F.one_hot(mlm_slot.clamp(min=0), self.num_tokens).float()
+            recon_pred = self.mlm_head(torch.cat([free_concepts, slot_onehot], dim=1))
+            recon_target = mlm_target
         else:
             recon_pred, recon_target = None, None
 
@@ -695,3 +800,200 @@ def load_basic(eval_mode: bool = True) -> SenseBERT:
         model.eval()
 
     return model
+
+
+# =============================================================================
+# SenseBERT V1 (TFG beta): no residue graph, no 3D features, no free concept neurons.
+# Same token-level design as the original model_v2.py of the tfg_juan_diaz repo
+# ([CLS], ESM, PTM distance, ESM score, WT, MUT, localization, domain, PTM type,
+# sequence window -> Transformer encoder -> 5 concept neurons -> binary head), with the
+# input-handling problems of that version fixed:
+#   - every numeric input (ESM embedding, ESM score, PTM distance) is standardized with
+#     statistics of the TRAIN split only, stored as buffers so they travel with the
+#     checkpoint (the TFG standardized the ESM score over the whole dataset, test included);
+#   - the PTM distance is log1p-scaled with "no PTM" (inf) and "unknown" (NaN) flags,
+#     instead of the 999 sentinel fed raw to a Linear layer;
+#   - a learned slot embedding per fixed token (optional, on by default): the encoder is
+#     permutation-invariant, so without it the window lost its order and the MUT token
+#     was indistinguishable from a window residue of the same amino acid;
+#   - the NORMALIZED concepts are returned (what the head uses), so the decorrelation
+#     penalty cannot be satisfied by shrinking them.
+# =============================================================================
+
+def v1_vocab_sizes():
+    """(num_loc, num_dom, num_ptm, total_vocab_size) of the shared categorical embedding,
+    with the fixed constants.py vocabularies ("Unknown" = index 0, shared)."""
+    sizes = [sum(1 for w in vocab if w != "Unknown") for vocab in (VOCAB_LOCALIZATION, VOCAB_DOMAIN, VOCAB_PTM)]
+    return (*sizes, 1 + sum(sizes))
+
+
+def numeric_array(series):
+    """Float array of a column; None -> NaN, inf kept."""
+    return np.asarray([np.nan if v is None else float(v) for v in series], dtype=np.float64)
+
+
+class MutationEffectDatasetV1(torch.utils.data.Dataset):
+    """Inputs of SenseBERT_v1 for the rows of a dataframe already passed through
+    utils.encode_categorical_columns (loc_idx, domain_idx, ptm_idx, wt_idx, mut_idx).
+    Numeric inputs are kept RAW (esm_score_raw; PTM distance with inf = no PTM and
+    NaN = unknown): SenseBERT_v1 standardizes them with its train-split buffers."""
+
+    def __init__(self, part_df):
+        num_loc, num_dom, _, _ = v1_vocab_sizes()
+        self.esm_reprs = torch.tensor(np.stack(part_df["esm_embedding"].to_numpy()).astype(np.float32))
+        self.esm_scores = torch.tensor(numeric_array(part_df["esm_score_raw"]), dtype=torch.float32)
+        self.distance_to_ptm = torch.tensor(numeric_array(part_df["Distance_to_Nearest_PTM"]), dtype=torch.float32)
+        # Global indices in the shared embedding: 0 = Unknown, then the localization,
+        # domain and PTM-type classes one after the other
+        loc = part_df["loc_idx"].to_numpy()
+        dom = part_df["domain_idx"].to_numpy()
+        ptm = part_df["ptm_idx"].to_numpy()
+        self.loc_labels = torch.tensor(loc).long()
+        self.domain_labels = torch.tensor(np.where(dom > 0, dom + num_loc, 0)).long()
+        self.ptm_type_idx = torch.tensor(np.where(ptm > 0, ptm + num_loc + num_dom, 0)).long()
+        self.wt_amino_acid = torch.tensor(part_df["wt_idx"].to_numpy()).long()
+        self.mut_amino_acid = torch.tensor(part_df["mut_idx"].to_numpy()).long()
+        self.sequence_windows = torch.tensor(
+            [[AA_TO_IDX.get(aa, 20) for aa in seq] for seq in part_df["Sequence_Window"]]
+        ).long()
+        self.effect_labels = torch.tensor(part_df["Effect"].to_numpy(dtype=np.float32))
+
+    def __len__(self):
+        return len(self.effect_labels)
+
+    def __getitem__(self, idx):
+        return {
+            "esm_repr": self.esm_reprs[idx],
+            "esm_score": self.esm_scores[idx],
+            "distance_to_ptm": self.distance_to_ptm[idx],
+            "ptm_type": self.ptm_type_idx[idx],
+            "loc_label": self.loc_labels[idx],
+            "domain_label": self.domain_labels[idx],
+            "wt_aa": self.wt_amino_acid[idx],
+            "mut_aa": self.mut_amino_acid[idx],
+            "sequence_window": self.sequence_windows[idx],
+            "effect_label": self.effect_labels[idx],
+        }
+
+
+def build_loader_v1(part_df, shuffle, batch_size=128):
+    """DataLoader of SenseBERT_v1 over the rows of `part_df` (see MutationEffectDatasetV1).
+    Only the training loader should be shuffled."""
+    return torch.utils.data.DataLoader(MutationEffectDatasetV1(part_df), batch_size=batch_size,
+                                       shuffle=shuffle, num_workers=0, pin_memory=True)
+
+
+def v1_input_stats(train_df, eps=1e-6):
+    """Standardization statistics of SenseBERT_v1's numeric inputs, from the TRAIN split
+    only (pass them to the constructor): per-dimension ESM embedding mean/std, raw ESM
+    score mean/std and log1p PTM-distance mean/std over the finite (real) distances."""
+    esm = np.stack(train_df["esm_embedding"].to_numpy()).astype(np.float64)
+    score = numeric_array(train_df["esm_score_raw"])
+    dist = numeric_array(train_df["Distance_to_Nearest_PTM"])
+    dist = np.log1p(np.clip(dist[np.isfinite(dist)], 0, None))
+    return {
+        "esm_mean": torch.tensor(esm.mean(0), dtype=torch.float32),
+        "esm_std": torch.tensor(np.maximum(esm.std(0), eps), dtype=torch.float32),
+        "score_mean": float(np.nanmean(score)),
+        "score_std": float(max(np.nanstd(score), eps)),
+        "dist_mean": float(dist.mean()) if dist.size else 0.0,
+        "dist_std": float(max(dist.std(), eps)) if dist.size else 1.0,
+    }
+
+
+class SenseBERT_v1(nn.Module):
+    """SenseBERT V1: Transformer encoder over [CLS, ESM, PTM distance, ESM score, WT, MUT,
+    localization, domain, PTM type, window_1..window_N] tokens, 5 concept neurons and a
+    linear binary head. forward() returns (logits [B, 1], normalized concepts [B, 5])."""
+
+    NUM_FIXED_TOKENS = 9  # CLS, ESM, distance, score, WT, MUT, loc, domain, PTM type
+
+    def __init__(self, esm_dim, total_vocab_size, window_size, num_amino_acids=21, d_model=64, nhead=4,
+                 num_layers=3, concept_dim=5, dropout=0.2, slot_embedding=True,
+                 esm_mean=None, esm_std=None, score_mean=0.0, score_std=1.0, dist_mean=0.0, dist_std=1.0):
+        super().__init__()
+        self.d_model = d_model
+        self._esm_dim = esm_dim
+        self._total_vocab_size = total_vocab_size
+        self.window_size = window_size
+        self.num_tokens = self.NUM_FIXED_TOKENS + window_size
+
+        # Train-split standardization statistics (v1_input_stats), saved with the weights
+        self.register_buffer("esm_mean", torch.zeros(esm_dim) if esm_mean is None else torch.as_tensor(esm_mean).float())
+        self.register_buffer("esm_std", torch.ones(esm_dim) if esm_std is None else torch.as_tensor(esm_std).float())
+        self.register_buffer("score_stats", torch.tensor([score_mean, score_std], dtype=torch.float32))
+        self.register_buffer("dist_stats", torch.tensor([dist_mean, dist_std], dtype=torch.float32))
+
+        self.global_tokenizer = nn.Embedding(total_vocab_size, d_model)
+        self.aa_embedding = nn.Embedding(num_amino_acids, d_model)
+        self.esm_projection = nn.Sequential(nn.Linear(esm_dim, d_model), nn.GELU(), nn.LayerNorm(d_model))
+        # [standardized log1p distance, "no PTM" flag, "unknown" flag]
+        self.dist_projection = nn.Sequential(nn.Linear(3, d_model), nn.GELU(), nn.LayerNorm(d_model))
+        self.score_projection = nn.Sequential(nn.Linear(1, d_model), nn.GELU(), nn.LayerNorm(d_model))
+
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, d_model))
+        nn.init.normal_(self.cls_token, std=0.02)
+        if slot_embedding:
+            self.slot_embedding = nn.Parameter(torch.zeros(1, self.num_tokens, d_model))
+            nn.init.normal_(self.slot_embedding, std=0.02)
+        else:
+            self.slot_embedding = None
+
+        encoder_layer = nn.TransformerEncoderLayer(d_model=d_model, nhead=nhead, dim_feedforward=d_model * 4,
+                                                   dropout=dropout, activation="gelu", batch_first=True)
+        self.bert_encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers, enable_nested_tensor=False)
+        self.layer_norm = nn.LayerNorm(d_model)
+        self.dropout = dropout
+
+        self.concept_layer = nn.Linear(d_model, concept_dim)
+        self.concept_norm = nn.LayerNorm(concept_dim)
+        self.output_layer = nn.Linear(concept_dim, 1)
+
+    def esm_dim(self):
+        return self._esm_dim
+
+    def total_vocab_size(self):
+        return self._total_vocab_size
+
+    def encode_distance(self, distance_to_ptm):
+        """[B] raw distances -> [B, 3]: standardized log1p value (0 when not real),
+        "no PTM" flag (inf) and "unknown" flag (NaN)."""
+        d = distance_to_ptm.float()
+        real = torch.isfinite(d)
+        value = torch.log1p(torch.where(real, d.clamp(min=0), torch.zeros_like(d)))
+        value = (value - self.dist_stats[0]) / self.dist_stats[1]
+        value = torch.where(real, value, torch.zeros_like(value))
+        return torch.stack([value, torch.isinf(d).float(), torch.isnan(d).float()], dim=1)
+
+    def forward(self, esm_repr, esm_score, ptm_type, loc_label, domain_label, wt_aa, mut_aa, distance_to_ptm,
+                sequence_window):
+        batch_size = esm_repr.size(0)
+        proj_esm = self.esm_projection((esm_repr.float() - self.esm_mean) / self.esm_std)
+        score = ((esm_score.float() - self.score_stats[0]) / self.score_stats[1]).nan_to_num(0.0)
+        proj_score = self.score_projection(score.unsqueeze(1))
+        proj_dist = self.dist_projection(self.encode_distance(distance_to_ptm))
+
+        emb_meta = self.global_tokenizer(torch.stack([loc_label, domain_label, ptm_type], dim=1))
+        bert_input = torch.cat([
+            self.cls_token.expand(batch_size, -1, -1),
+            proj_esm.unsqueeze(1), proj_dist.unsqueeze(1), proj_score.unsqueeze(1),
+            self.aa_embedding(wt_aa).unsqueeze(1), self.aa_embedding(mut_aa).unsqueeze(1),
+            emb_meta, self.aa_embedding(sequence_window),
+        ], dim=1)
+        if bert_input.size(1) != self.num_tokens:
+            raise ValueError(f"Expected {self.num_tokens} tokens (window_size={self.window_size}), got {bert_input.size(1)}")
+        if self.slot_embedding is not None:
+            bert_input = bert_input + self.slot_embedding
+
+        cls = self.layer_norm(self.bert_encoder(bert_input))[:, 0, :]
+        cls = F.dropout(cls, p=self.dropout, training=self.training)
+        concepts = self.concept_norm(self.concept_layer(cls))
+        return self.output_layer(concepts), concepts
+
+
+def load_sensebert_v1(path, device="cpu"):
+    """(model in eval mode, checkpoint dict) from a scripts/train_v1.py checkpoint."""
+    checkpoint = torch.load(path, map_location=device, weights_only=False)
+    model = SenseBERT_v1(**checkpoint["config"])
+    model.load_state_dict(checkpoint["state_dict"])
+    return model.to(device).eval(), checkpoint
