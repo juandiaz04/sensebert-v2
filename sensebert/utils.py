@@ -35,6 +35,7 @@ import glob
 import shutil
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from bioservices import UniProt
 import requests
@@ -413,25 +414,47 @@ def ptm_distance_array(df):
     return pd.to_numeric(df["Distance_to_Nearest_PTM"], errors="coerce").to_numpy(dtype=float)
 
 
-def fetch_sequences_batch(protein_ids, batch_size=90, retry_batch_size=20, request_delay=0.2):
+def fetch_sequence_single(accession, attempts=4):
+    """Canonical sequence of ONE accession from its UniProt entry (/uniprotkb/<acc>.json,
+    the same URL create_dataset.py downloads, so it is usually already in the download
+    cache). Retries transient failures (network, 429, 5xx) with exponential backoff.
+    Returns the sequence, or None if UniProt has no such entry or keeps failing."""
+    url = f"https://rest.uniprot.org/uniprotkb/{accession}.json"
+    for attempt in range(attempts):
+        try:
+            r = http_cache.get(url, timeout=30)
+            if r.status_code == 200:
+                return r.json().get("sequence", {}).get("value") or None
+            if r.status_code in (400, 404):
+                return None  # definitive: no such entry
+        except Exception:
+            pass
+        time.sleep(2 ** attempt)
+    return None
+
+
+def fetch_sequences_batch(protein_ids, batch_size=90, retry_batch_size=20, request_delay=0.2,
+                          batch_attempts=3, single_workers=8):
     """Bulk-fetches canonical UniProt FASTA sequences for many accessions per request,
     instead of one request per protein (14k proteins one-by-one would mean 14k round
     trips). Uses UniProt's /uniprotkb/stream endpoint with an OR'd accession query.
+    That endpoint intermittently answers HTTP 500 to perfectly valid batches, so:
+      1. each batch is retried `batch_attempts` times with exponential backoff;
+      2. a batch that keeps failing is split into chunks of `retry_batch_size`;
+      3. every accession still missing is fetched ONE BY ONE from its entry
+         (fetch_sequence_single, `single_workers` in parallel), which is the endpoint
+         create_dataset.py already used, hence mostly a disk-cache hit.
     Args:
     protein_ids (iterable): UniProt accessions (isoform suffixes like '-2' are stripped).
-    batch_size (int): Accessions per request (default: 90 -- large OR queries, e.g. the
-    previous default of 200, can exceed UniProt's URL-length/query-complexity limits
-    and get rejected outright; unlike a per-protein failure, a rejected BATCH silently
-    drops every accession in it, which is what produced far fewer sequences than
-    expected proteins).
-    retry_batch_size (int): If a batch fails, retry it split into chunks of this size
-    (default: 20) instead of giving up on the whole batch -- narrows down which
-    accessions specifically are the problem instead of losing all of them.
+    batch_size (int): Accessions per request (default: 90 -- large OR queries can exceed
+    UniProt's URL-length/query-complexity limits and get rejected outright).
+    retry_batch_size (int): Chunk size for the retry of a failed batch (default: 20).
     request_delay (float): Seconds to sleep between requests, to avoid hammering the API.
+    batch_attempts (int): Attempts per batch / chunk before giving up on it (default: 3).
+    single_workers (int): Parallel workers for the one-by-one fallback (default: 8).
     Returns:
-    dict: {accession: sequence}. Accessions UniProt didn't return (retired, typo,
-    non-UniProt identifier, etc.) are simply absent -- the caller decides how to
-    handle those (e.g. treat as their own singleton cluster).
+    dict: {accession: sequence}. Accessions UniProt has no entry for (retired, typo,
+    non-UniProt identifier) are absent -- the caller decides how to handle them.
     """
     def parse_fasta(text, into):
         for record in text.split(">")[1:]:
@@ -442,39 +465,49 @@ def fetch_sequences_batch(protein_ids, batch_size=90, retry_batch_size=20, reque
             into[accession] = "".join(seq_lines)
 
     def fetch_chunk(chunk):
+        """True if the chunk was fetched (sequences added), False after every attempt failed."""
         query = " OR ".join(f"accession:{pid}" for pid in chunk)
         url = f"https://rest.uniprot.org/uniprotkb/stream?query={query}&format=fasta"
-        r = http_cache.get(url, timeout=60)
-        return r
+        for attempt in range(batch_attempts):
+            try:
+                r = http_cache.get(url, timeout=60)
+                if r.status_code == 200:
+                    parse_fasta(r.text, sequences)
+                    return True
+                if r.status_code not in (429, 500, 502, 503, 504):
+                    return False  # not transient: retrying the same query is useless
+            except Exception:
+                pass
+            time.sleep(2 ** attempt)
+        return False
 
     clean_ids = sorted({str(p).split('-')[0].strip() for p in protein_ids})
     sequences = {}
     n_batches = -(-len(clean_ids) // batch_size)
+    failed_batches = 0
 
     for bi, i in enumerate(range(0, len(clean_ids), batch_size), 1):
         chunk = clean_ids[i:i + batch_size]
-        try:
-            r = fetch_chunk(chunk)
-            if r.status_code == 200 and r.text.strip():
-                parse_fasta(r.text, sequences)
-            else:
-                print(f"⚠️ Sequence batch {bi}/{n_batches} failed (HTTP {r.status_code}, {len(chunk)} accessions, url_len={len(r.url) if hasattr(r, 'url') else '?'}): {r.text[:200]!r} -- retrying in smaller chunks")
-                for j in range(0, len(chunk), retry_batch_size):
-                    sub_chunk = chunk[j:j + retry_batch_size]
-                    try:
-                        r2 = fetch_chunk(sub_chunk)
-                        if r2.status_code == 200 and r2.text.strip():
-                            parse_fasta(r2.text, sequences)
-                        else:
-                            print(f"    ⚠️ Retry sub-chunk still failed (HTTP {r2.status_code}, {len(sub_chunk)} accessions): {sub_chunk[:3]}...")
-                    except Exception as e2:
-                        print(f"    ⚠️ Retry sub-chunk raised {e2}: {sub_chunk[:3]}...")
-                    time.sleep(request_delay)
-        except Exception as e:
-            print(f"⚠️ Sequence batch {bi}/{n_batches} raised an exception ({len(chunk)} accessions): {e}")
+        if not fetch_chunk(chunk):
+            failed_batches += 1
+            for j in range(0, len(chunk), retry_batch_size):
+                fetch_chunk(chunk[j:j + retry_batch_size])
+                time.sleep(request_delay)
         if bi % 10 == 0 or bi == n_batches:
-            print(f"  Fetched sequences: {len(sequences)} / {len(clean_ids)} so far (batch {bi}/{n_batches})...")
+            print(f"  Fetched sequences: {len(sequences)} / {len(clean_ids)} so far (batch {bi}/{n_batches}, "
+                  f"{failed_batches} batch(es) needed a retry)...")
         time.sleep(request_delay)
+
+    missing = [pid for pid in clean_ids if pid not in sequences]
+    if missing:
+        print(f"  {len(missing)} accession(s) still missing after the batch requests -- fetching them one by one...")
+        with ThreadPoolExecutor(max_workers=single_workers) as executor:
+            for pid, seq in zip(missing, executor.map(fetch_sequence_single, missing)):
+                if seq:
+                    sequences[pid] = seq
+        still = [pid for pid in missing if pid not in sequences]
+        print(f"  One-by-one fallback recovered {len(missing) - len(still)} / {len(missing)}"
+              + (f"; no sequence for: {still[:10]}{'...' if len(still) > 10 else ''}" if still else ""))
     return sequences
 
 
@@ -574,7 +607,15 @@ def compute_protein_clusters(df, protein_col="Protein_ID", min_seq_id=0.3, work_
     n_clusters = len(set(cluster_map.values()))
     print(f"✅ {len(unique_ids)} proteins -> {n_clusters} clusters at {min_seq_id * 100:.0f}% identity")
 
-    if cache_path:
+    # A protein without sequence is a singleton cluster, so its homologs are NOT grouped
+    # with it and may straddle train and test. Such a mapping is never cached: a later
+    # run would otherwise reuse it as if complete, and the leak would become permanent.
+    no_sequence = [pid for pid in unique_ids if str(pid).split('-')[0].strip() not in sequences]
+    if no_sequence:
+        print(f"⚠️ {len(no_sequence)} protein(s) without sequence are singleton clusters (their homologs are not "
+              f"grouped with them): {no_sequence[:10]}{'...' if len(no_sequence) > 10 else ''}. "
+              f"The cluster mapping is NOT cached, so the next run retries them.")
+    elif cache_path:
         pd.DataFrame({protein_col: list(cluster_map.keys()), "Cluster_ID": list(cluster_map.values())}).to_csv(cache_path, index=False)
         print(f"Cached cluster mapping to {cache_path}")
 
