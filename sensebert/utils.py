@@ -29,7 +29,8 @@ from sensebert.protein_graph import compute_graph_3d_stats
 # Order matches MutationEffectDataset.wt_features_3d and SenseBERT's recon target
 STRUCTURE_3D_COLS = ['closeness_3d', 'betweenness_3d', 'salt_bridge_3d', 'is_interface_3d']
 PTM_DISTANCE_COLS = ['Distance_to_Nearest_PTM', 'ptm_graph_dist_min', 'ptm_graph_count_radius', 'ptm_graph_density']
-from sklearn.metrics import f1_score, average_precision_score
+from sklearn.metrics import f1_score, average_precision_score, roc_auc_score
+from scipy.stats import spearmanr
 import os
 import glob
 import shutil
@@ -1365,19 +1366,26 @@ def train(model, train_loader, valid_loader, criterion, optimizer, device, num_e
         if (epoch + 1) % 5 == 0:
             model.eval()
 
-            # Validation AUPRC (checkpoint selection), BCE and accuracy
+            # Validation AUPRC (checkpoint selection), plus AUC, Spearman, BCE and accuracy
             actual_labels, predictions, val_loss, val_probs, _ = evaluate_model(model, valid_loader, criterion, device, epoch, threshold=threshold)
             val_acc = (np.array(actual_labels) == np.array(predictions)).mean() * 100
             val_auprc = average_precision_score(actual_labels, val_probs)
+            val_auc = roc_auc_score(actual_labels, val_probs)
+            val_spearman = spearmanr(val_probs, actual_labels).correlation
 
-            print(f"Epoch {epoch+1} | Train Loss (full): {train_loss:.4f} | Val BCE: {val_loss:.4f} | Val Acc: {val_acc:.2f}% | Val AUPRC: {val_auprc:.4f}")
+            print(f"Epoch {epoch+1} | Train Loss (full): {train_loss:.4f} | Val BCE: {val_loss:.4f} | Val Acc: {val_acc:.2f}% "
+                  f"| Val AUPRC: {val_auprc:.4f} | Val AUC: {val_auc:.4f} | Val Spearman: {val_spearman:.4f}")
 
             # Model is saved if the validation AUPRC has improved
             if val_auprc > best_auprc:
                 best_auprc = val_auprc
                 best_epoch = epoch + 1
+                # Validation metrics of the selected checkpoint, stored with it
+                val_metrics = {'auprc': float(val_auprc), 'auc': float(val_auc), 'spearman': float(val_spearman),
+                               'bce': float(val_loss), 'accuracy': float(val_acc)}
                 if save_path is not None:
-                    torch.save(_checkpoint(model, {**(metadata or {}), 'best_epoch': best_epoch}), save_path)
+                    torch.save(_checkpoint(model, {**(metadata or {}), 'best_epoch': best_epoch,
+                                                   'val_metrics': val_metrics}), save_path)
                     print(f"New record, saving model to {save_path}")
                 else:
                     print(f"Skipping storage of weights")

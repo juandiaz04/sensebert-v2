@@ -198,7 +198,8 @@ def fit(model, train_loader, valid_loader, criterion, optimizer, device, args, n
         labels, probs, _ = predict(model, valid_loader, device)
         val = compute_metrics(labels, probs, 0.5)
         history.append({"epoch": epoch, "train_loss": train_loss, "val_auprc": val["auprc"],
-                        "val_auroc": val["auroc"], "val_bce_unweighted": val["bce_unweighted"]})
+                        "val_auroc": val["auroc"], "val_spearman": val["spearman"],
+                        "val_bce_unweighted": val["bce_unweighted"]})
         improved = val["auprc"] > best_auprc + args.min_delta
         if improved:
             best_auprc, best_epoch, waited = val["auprc"], epoch, 0
@@ -206,7 +207,8 @@ def fit(model, train_loader, valid_loader, criterion, optimizer, device, args, n
         else:
             waited += 1
         print(f"{log_prefix}Epoch {epoch:3d} | train loss {train_loss:.4f} | val AUPRC {val['auprc']:.4f} "
-              f"| val AUROC {val['auroc']:.4f} | val BCE {val['bce_unweighted']:.4f}" + ("  *" if improved else ""))
+              f"| val AUROC {val['auroc']:.4f} | val Spearman {val['spearman']:.4f} | val BCE {val['bce_unweighted']:.4f}"
+              + ("  *" if improved else ""))
         if waited >= args.patience:
             print(f"{log_prefix}Early stopping: no validation AUPRC improvement in {args.patience} epochs.")
             break
@@ -344,7 +346,7 @@ def run_split(train_df, valid_df, test_df, args, out_dir, split_meta, num_epochs
           f"AUROC {m['auroc']:.4f} | AUPRC {m['auprc']:.4f} (random {m['prevalence_pathogenic']:.3f}) | "
           f"Spearman {m['spearman']:.4f} | macro-F1 {m['macro_f1']:.4f} | F1 benign {m['f1_benign']:.4f} | "
           f"F1 pathogenic {m['f1_pathogenic']:.4f} | MCC {m['mcc']:.4f}")
-    return {"test": test_metrics, "best_epoch": best_epoch, "threshold": threshold}
+    return {"test": test_metrics, "valid": valid_metrics, "best_epoch": best_epoch, "threshold": threshold}
 
 
 def train_final(df, args, num_epochs, threshold, weights_path, extra_meta):
@@ -446,7 +448,9 @@ def run_cross_validation(df, args, out_dir, proteins_of_interest):
         rows.append({"fold": fold, "gpcr_fold": is_gpcr, "best_epoch": result["best_epoch"],
                      **result["test"]["at_valid_threshold"],
                      **{f"{k}@0.5": v for k, v in result["test"]["at_0.5"].items()
-                        if k in ("f1_benign", "f1_pathogenic", "macro_f1", "mcc", "balanced_accuracy")}})
+                        if k in ("f1_benign", "f1_pathogenic", "macro_f1", "mcc", "balanced_accuracy")},
+                     # Validation of the selected checkpoint (same split that chose it)
+                     **{f"val_{k}": result["valid"][k] for k in ("auprc", "auroc", "spearman", "bce_unweighted")}})
 
     per_fold = pd.DataFrame(rows)
     per_fold.to_csv(os.path.join(cv_dir, "cv_metrics_per_fold.csv"), index=False)

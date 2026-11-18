@@ -218,12 +218,21 @@ def evaluate_fold(model, test_loader, criterion, args, cv_path, fold_idx, is_gpc
         np.save(os.path.join(cv_path, "metrics", f"concepts_fold{fold_idx}.npy"), concepts)
         np.save(os.path.join(cv_path, "metrics", f"labels_fold{fold_idx}.npy"), tot_labels)
 
+    # Validation metrics of the selected checkpoint (stored with it by utils.train;
+    # NaN for checkpoints saved before they were)
+    checkpoint = torch.load(fold_weights_path(cv_path, fold_idx, is_gpcr), map_location="cpu", weights_only=False)
+    val = checkpoint.get("val_metrics", {}) if isinstance(checkpoint, dict) else {}
+
     row = {
         "Fold": fold_idx, "GPCR_fold": is_gpcr, "Best_Epoch": best_epoch, "N_Test": len(tot_labels),
         "Accuracy": acc, "Balanced_Accuracy": bal_acc, "F1_Benign": f1_per_class[0], "F1_Pathogenic": f1_per_class[1],
         "F1_Macro": f1_macro, "MCC": mcc, "AUC": roc_auc, "Average_Precision": ap,
         "Spearman": spearman, "Spearman_p": spearman_p, "Test_BCE": test_bce,
+        "Val_AUPRC": val.get("auprc", np.nan), "Val_AUC": val.get("auc", np.nan),
+        "Val_Spearman": val.get("spearman", np.nan), "Val_BCE": val.get("bce", np.nan),
     }
+    print(f"Fold {fold_idx} validation (checkpoint of epoch {best_epoch}) -> AUPRC: {row['Val_AUPRC']:.4f} | "
+          f"AUC: {row['Val_AUC']:.4f} | Spearman: {row['Val_Spearman']:.4f}")
     with open(fold_metrics_path(cv_path, fold_idx), "w") as fh:
         json.dump({k: (v.item() if hasattr(v, "item") else v) for k, v in row.items()}, fh, indent=2)
     return row, (fpr, tpr, roc_auc)
