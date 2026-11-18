@@ -165,11 +165,15 @@ def get_blosum62_tensor():
     Returns a (21, 21) tensor representing the BLOSUM62 substitution matrix for amino acids.
     The order of amino acids is:
     ['A', 'R', 'N', 'D', 'C', 'Q', 'E', 'G', 'H', 'I', 'L', 'K', 'M', 'F', 'P', 'S', 'T', 'W', 'Y', 'V', 'X']
+
+    The raw log-odds scores are returned on purpose. Their sign is the signal (a
+    substitution being more or less likely than chance), so rescaling the matrix to a
+    non-negative range would throw it away and leave a large constant offset behind.
+    The 'X' row/column (unknown residue) is 0, i.e. log-odds of "no information".
     """
     blosum_tensor = torch.tensor(BLOSUM62_MATRIX, dtype=torch.float32)
-    blosum_tensor = (blosum_tensor - blosum_tensor.min()) / (blosum_tensor.max() - blosum_tensor.min())
 
-    final_matrix = torch.full((21, 21), 0.5, dtype=torch.float32)
+    final_matrix = torch.zeros((21, 21), dtype=torch.float32)
     final_matrix[:20, :20] = blosum_tensor
     return final_matrix
 
@@ -355,8 +359,15 @@ class SenseBERT(nn.Module):
             print("Starting with BLOSUM62 initialization for amino acid embeddings...")
             with torch.no_grad():
                 B = get_blosum62_tensor()
-                U, S, V = torch.svd(B)
+                # Double-centre before factorising: on a log-odds matrix a constant
+                # offset otherwise soaks up the leading singular direction, spending it
+                # on a near-constant vector that carries no per-residue signal.
+                B = B - B.mean(0, keepdim=True) - B.mean(1, keepdim=True) + B.mean()
+                U, S, _ = torch.linalg.svd(B)
                 blosum_vectors = U * torch.sqrt(S)
+                # Match the scale of the random tail, so the 21 BLOSUM dimensions don't
+                # start an order of magnitude larger than the remaining d_model - 21.
+                blosum_vectors = blosum_vectors * (0.02 / blosum_vectors.std())
                 initial_weights = torch.randn(num_amino_acids, d_model) * 0.02
                 initial_weights[:, :21] = blosum_vectors
                 self.aa_embedding.weight.copy_(initial_weights)
