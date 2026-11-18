@@ -1377,7 +1377,7 @@ def train(model, train_loader, valid_loader, criterion, optimizer, device, num_e
                 best_auprc = val_auprc
                 best_epoch = epoch + 1
                 if save_path is not None:
-                    torch.save(_checkpoint(model, metadata), save_path)
+                    torch.save(_checkpoint(model, {**(metadata or {}), 'best_epoch': best_epoch}), save_path)
                     print(f"New record, saving model to {save_path}")
                 else:
                     print(f"Skipping storage of weights")
