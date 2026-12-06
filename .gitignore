@@ -1,5 +1,27 @@
-# Logs
-*.log
+# =============================================================================
+# Solo se sube código. Lista blanca: se ignora todo y se readmite
+# explícitamente lo que es código o configuración necesaria para ejecutarlo.
+# Para subir un archivo nuevo de otro tipo, añade aquí una línea "!nombre".
+# =============================================================================
 
-# Batch unprocessed data
-data_partitions_complete/
+# 1. Ignorar todo (también datasets, resultados, pesos, logs, figuras, grafos,
+#    particiones, salidas de FoldX/MMseqs2, .pkl, .csv, .png, ...)
+*
+
+# 2. Readmitir solo los archivos de la raíz (git no entra en carpetas
+#    ignoradas, así que ninguna carpeta de datos o resultados se sube)
+!/*.py
+!/*.ipynb
+!/environment.yml
+!/README.md
+!/.gitignore
+!/constants.json
+
+# 3. Aunque tengan extensión de código, no subir:
+# copias en conflicto de OneDrive ("archivo-NOMBRE-PC.py")
+/*-LAPTOP-*
+# copias de seguridad
+/*.backup.*
+/*.bak
+# scripts de pruebas sueltas
+/prueba_*.py

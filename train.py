@@ -1,3 +1,4 @@
+#!/usr/bin/env python3
 """
 train.py
 ===========================================================================
@@ -28,8 +29,10 @@ import pandas as pd
 from sklearn.model_selection import train_test_split, GroupShuffleSplit
 from tqdm import tqdm
 import numpy as np
-from utils_v2 import *
-from model_v2 import SenseBERT, MutationEffectDataset
+from utils import *
+from model import SenseBERT, MutationEffectDataset, TOKEN_GROUP_NAMES
+from protein_graph import load_graph_store
+from constants import AA_TO_IDX, VOCAB_DOMAIN, VOCAB_PTM, VOCAB_LOCALIZATION, PROTEINS_OF_INTEREST
 from scipy.stats import spearmanr
 
 # PCA and result visualization
@@ -61,7 +64,12 @@ def training_loop():
     parser.add_argument('-n', '--num-epochs', type=int, default=100)
     parser.add_argument('-lr', '--learning-rate', type=float, default=1e-6)
     parser.add_argument('-d', '--device', type=str, choices=['cuda', 'cpu'], default='cpu')
-    parser.add_argument('--test-size', type=float, default=0.2, help='Proportion of the entries that will be used in evaluation')
+    parser.add_argument('--test-size', type=float, default=0.2, help='Proportion of the entries held out as TEST (evaluated once, at the end)')
+    parser.add_argument('--valid-size', type=float, default=0.1, help='Proportion of the entries used as VALIDATION (checkpoint selection) (default: 0.1)')
+    parser.add_argument('--proteins-of-interest', nargs='+', default=None, help='Protein IDs whose homology clusters always go to the test set (default: constants.PROTEINS_OF_INTEREST)')
+    parser.add_argument('--min-seq-id', type=float, default=0.3, help='Minimum sequence identity (0-1) for grouping homologous proteins on the same side of the split (default: 0.3 = 30%%)')
+    parser.add_argument('--drop-tokens', nargs='*', default=[], choices=TOKEN_GROUP_NAMES, help='Ablation: input token groups the model is trained (and later evaluated) without, e.g. --drop-tokens window ptm_type ptm_distance')
+    parser.add_argument('--graphs', type=str, default=None, help='Residue graph store directory (compute_protein_graph.py). If given, SenseBERT also encodes the 3D neighbourhood of each mutation; if omitted, the model is trained without it')
 
     args = parser.parse_args()
     input_path = args.input
@@ -89,42 +97,40 @@ def training_loop():
         print(f"El archivo no existe o no tiene la extensión correcta. Error: {e}")
         sys.exit()
 
-    columnas_con_nulos = ['Nearest_PTM', 'Domain_Affected', 'Localization_Affected']
+    # Null categorical values are labeled as "Unknown"; NaN/inf in PTM distances and 3D features are kept (see clean_null_values)
+    df = clean_null_values(df)
 
-    # Null values are labeled as "Unknown" for categorical classes and 999 for "Distance to nearest PTM"
-    df[columnas_con_nulos] = df[columnas_con_nulos].fillna("Unknown")
-
-    df['Distance_to_Nearest_PTM'] = pd.to_numeric(df['Distance_to_Nearest_PTM'], errors='coerce')
-    df = df.dropna()
-
-    # A pretrained model is used to map UniProt labels to a small number of terms, to ease training
-    ## Vocab definition
-    vocab_domain = [
-        "Catalytic", "Nucleic Acid Binding", "Protein Binding", "Small Molecule Binding", 
-        "Structural Architecture", "Transmembrane Transporter", "Signaling Regulation", 
-        "Immune Defense", "Alpha helix", "Beta strand", "Disordered", "Unknown"
-    ]
-    vocab_ptm = [
-        "O-Glycosylation", "N-Glycosylation", "Phosphorylation", "Ubiquitination", 
-        "Acetylation", "Methylation", "Sumoylation", "Palmitoylation", 
-        "Disulfide bond", "Proteolytic cleavage", "Unknown"
-    ]
-    vocab_localization = [
-        "Intracellular", "Transmembrane", "Extracellular", "Mitochondria", 
-        "Cytosolic", "Nucleus", "Ribosomal", "Unknown"
-    ]
-
-    ## Mapping
-    df["Domain_Affected"] = assign_keyword(df, vocab_domain, "Domain_Affected", device)
-    df["Nearest_PTM"] = assign_keyword(df, vocab_ptm, "Nearest_PTM", device)
-    df["Localization_Affected"] = assign_keyword(df, vocab_localization, "Localization_Affected", device)
+    # A pretrained model is used to map UniProt labels to a small number of terms, to ease training.
+    # Vocabularies (and the index of each term) are defined once in constants.py.
+    df["Domain_Affected"] = assign_keyword(df, VOCAB_DOMAIN, "Domain_Affected", device)
+    df["Nearest_PTM"] = assign_keyword(df, VOCAB_PTM, "Nearest_PTM", device)
+    df["Localization_Affected"] = assign_keyword(df, VOCAB_LOCALIZATION, "Localization_Affected", device)
 
     # Create a balanced dataset (Recuperando diccionarios dinámicos)
-    train_df, test_df, train_loader, test_loader, vocab_size, loc_mapping, domain_mapping, ptm_mapping = create_balanced_dataset(df, test_size=test_size)
+    graph_store = load_graph_store(args.graphs) if args.graphs else None
+
+    proteins_of_interest = args.proteins_of_interest or PROTEINS_OF_INTEREST
+    (train_df, valid_df, test_df, train_loader, valid_loader, test_loader,
+     vocab_size, loc_mapping, domain_mapping, ptm_mapping) = create_balanced_dataset(
+        df, test_size=test_size, valid_size=args.valid_size, min_seq_id=args.min_seq_id,
+        graph_store=graph_store, proteins_of_interest=proteins_of_interest,
+    )
+
+    # Reconstruction target / graph input stats fit on the train split only (never on test_loader)
+    recon_mean, recon_std = compute_recon_stats(train_loader)
+    input_stats = compute_input_stats(train_loader)
+    graph_3d_mean, graph_3d_std = graph_3d_stats_for(train_loader, graph_store)
 
     # Base model that will be used for training
-    esm_dim = len(df["esm_embedding"][0])
-    model = SenseBERT(esm_dim=esm_dim, total_vocab_size=vocab_size, use_blosum_init=True)
+    esm_dim = len(df["esm_embedding"].iloc[0])
+    model = SenseBERT(
+        esm_dim=esm_dim, total_vocab_size=vocab_size, use_blosum_init=True,
+        recon_mean=recon_mean, recon_std=recon_std, **input_stats,
+        use_graph=graph_store is not None, graph_3d_mean=graph_3d_mean, graph_3d_std=graph_3d_std,
+        dropped_tokens=args.drop_tokens,
+    )
+    if args.drop_tokens:
+        print(f"Ablation: training WITHOUT the input token group(s) {args.drop_tokens}")
     model.to(device)
 
     # Define optimizer and loss function
@@ -135,33 +141,45 @@ def training_loop():
     class_weights = torch.tensor([weight]).to(device)
     criterion = nn.BCEWithLogitsLoss(pos_weight=class_weights) # Binary loss function
 
-    # Patch to avoid NaNs and infinite/extremely high values in our training dataset
-    for loader in [train_loader, test_loader]:
-        loader.dataset.distance_to_ptm = torch.nan_to_num(
-            loader.dataset.distance_to_ptm, nan=999.0, posinf=999.0, neginf=0.0
-        )
-        loader.dataset.distance_to_ptm = torch.where(
-            loader.dataset.distance_to_ptm > 999, 
-            torch.tensor(999.0, dtype=loader.dataset.distance_to_ptm.dtype), 
-            loader.dataset.distance_to_ptm
-        )
-    
+    # NOTE: PTM distances (inf = no PTM, NaN = unknown) and 3D features (NaN = no
+    # structure) are deliberately left as-is: SenseBERT.forward encodes them with
+    # indicator flags, and NaN 3D targets are masked out of the reconstruction loss.
+
     # 🌟 Preparamos los metadatos biológicos estructurales para la función train
     meta_entrenamiento = {
         'loc_mapping': loc_mapping,
         'domain_mapping': domain_mapping,
-        'ptm_mapping': ptm_mapping
+        'ptm_mapping': ptm_mapping,
+        'use_graph': graph_store is not None,
+        'dropped_tokens': list(args.drop_tokens),  # informative; the model applies it from its token_drop_mask buffer
+        # Everything valid_binary.py needs to rebuild exactly this split
+        'min_seq_id': args.min_seq_id,
+        'test_size': test_size,
+        'valid_size': args.valid_size,
+        'proteins_of_interest': list(proteins_of_interest),
     }
 
     master_weights_path = os.path.join(output_path, "weights", "best_model.pth")
     
     # 🌟 Ejecutar el entrenamiento pasándole los mapeos en el nuevo argumento 'metadata'
     # La propia función train se encargará de guardarlo todo junto en caliente
+    # Checkpoint selection on VALIDATION; the test set is only evaluated once, below
     train(
-        model, train_loader, test_loader, criterion, optimizer, 
+        model, train_loader, valid_loader, criterion, optimizer,
         device=device, num_epochs=num_epochs, save_path=master_weights_path,
         metadata=meta_entrenamiento
     )
+
+    # train() only checkpoints every 5 epochs; guard against short/quick-iteration runs
+    # (e.g. --num-epochs below 5, or not a multiple of 5) leaving no file to load below
+    if not os.path.exists(master_weights_path):
+        print(f"Aviso: no se generó checkpoint en {num_epochs} épocas (no llegó a un múltiplo de 5). Guardando pesos actuales.")
+        torch.save({
+            'state_dict': model.state_dict(),
+            'esm_dim': model.esm_dim(),
+            'vocab_size': model.total_vocab_size(),
+            **meta_entrenamiento,
+        }, master_weights_path)
 
     # Volvemos a cargar los mejores pesos que guardó la función train para la evaluación final
     checkpoint_final = torch.load(master_weights_path, map_location=device, weights_only=False)
@@ -223,32 +241,22 @@ def training_loop():
     plt.close()
 
     # Explainability of the concept layer
-    id_to_domain = {i: name for i, name in enumerate(vocab_domain)}
-    id_to_ptm = {i: name for i, name in enumerate(vocab_ptm)}
-    id_to_loc = {i: name for i, name in enumerate(vocab_localization)}
-
-
-    AA_TO_IDX = {
-        'A': 0, 'R': 1, 'N': 2, 'D': 3, 'C': 4, 'Q': 5, 'E': 6, 'G': 7, 'H': 8, 
-        'I': 9, 'L': 10, 'K': 11, 'M': 12, 'F': 13, 'P': 14, 'S': 15, 'T': 16, 
-        'W': 17, 'Y': 18, 'V': 19, 'X': 20
-    }
-
+    # (these columns already hold the constants.py vocabulary terms as text)
     df_readable = pd.DataFrame()
-    df_readable['Domain'] = test_df['Domain_Affected'].map(id_to_domain)
-    df_readable['PTM'] = test_df['Nearest_PTM'].map(id_to_ptm)
-    df_readable['Localization'] = test_df['Localization_Affected'].map(id_to_loc)
+    df_readable['Domain'] = test_df['Domain_Affected']
+    df_readable['PTM'] = test_df['Nearest_PTM']
+    df_readable['Localization'] = test_df['Localization_Affected']
     df_readable['WT'] = test_df['Nomenclature'].apply(lambda x: AA_TO_IDX.get(x[0], 20))
     df_readable['Mut'] = test_df['Nomenclature'].apply(lambda x: AA_TO_IDX.get(x[-1], 20))
 
     df_dummies = pd.get_dummies(df_readable, prefix=['Domain', 'PTM', 'Loc'])
 
-    X_test_base = test_df[['esm_score', 'Distance_to_Nearest_PTM', 'closeness_3d', 'betweenness_3d', 'salt_bridge_3d']].reset_index(drop=True)
+    X_test_base = test_df[['esm_score', 'Distance_to_Nearest_PTM', 'ptm_graph_dist_min', 'ptm_graph_count_radius', 'ptm_graph_density', 'closeness_3d', 'betweenness_3d', 'salt_bridge_3d']].reset_index(drop=True)
     X_all_clean = pd.concat([X_test_base, df_dummies.reset_index(drop=True)], axis=1)
     X_all_clean = X_all_clean.replace([np.inf, -np.inf], [999, -999]).fillna(0)
     X_all_clean.columns = X_all_clean.columns.astype(str)
 
-    for i in range(concepts.shape[1]): # Iterates over all concept neurons
+    for i in range(concepts.shape[1]): # Iterates over the first five concept neurons (focused on the binary task)
         y_concept = concepts[:, i]
         
         arbol_justo = DecisionTreeRegressor(max_depth=3, random_state=42)

@@ -1,349 +1,433 @@
-#!/usr/bin/env python3
-"""
-predict.py
-===========================================================================
-Pipeline for the binary inference of SenseBERT, returning a pathogenicity score and the refined concept vector for each possible single-point mutation of a given protein. 
-This concept vector may be used as input for the multi-class inference step.
-Usage:
-```
-python predict.py -p <UniProt Accession or Entry Name> --esm_model <path to local ESM model .pt file> --weights <path to SenseBERT weights> --output_csv <output CSV path> --threshold <pathogenicity threshold> --batch_size <batch size for inference> --device <cuda or cpu>
-```
-
-Example:
-```
-python predict.py -p P12345 --esm_model esm1b_t33_650M_UR50S.pt --weights sensebert_weights.pth --output_csv pathogenic_landscape.csv --threshold 0.5 --batch_size 64 --device cuda
-```
-
-Author: Juan Díaz Lara, Alejandro Rodríguez González, Ernestina Menasalvas Ruiz, Paloma Tejera Nevado
-Contact: juan.diaz.lara@alumnos.upm.es
-Groups: Medical Data Analytics Laboratory (MEDAL), Universidad Politécnica de Madrid (UPM)
-License: MIT License
-Version: 1.0
-Maintainer: Juan Díaz Lara
-"""
-
 import argparse
 import os
 import sys
+import tempfile
+from pathlib import Path
 import numpy as np
 import pandas as pd
+import requests
 import torch
 import esm
+from scipy.spatial.distance import mahalanobis # Criterion to consider your variant as more pathogenic than X%
 from torch import nn
-from transformers import AutoTokenizer, AutoModel
-from sklearn.metrics.pairwise import cosine_similarity
-from create_dataset import extract_3d_structural_features
+import contextlib
+
 
 from model import SenseBERT
-from utils import MutationEffectDataset
-from predict import fetch_uniprot_data, extract_structural_features, silent_evaluate
+from utils import assign_keyword, evaluate_model, MutationEffectDataset, compute_esm_score_stats, vocab_mapping, categorical_vocab_size
+from create_dataset import choose_structure, load_structure, download_uniprot_features, esm_residue_outputs
+from protein_graph import residue_3d_values, build_protein_graph, sequence_window
+from foldx_features import structure_source_of
+from ptm_graph_features import get_protein_ptm_graph_features
+from constants import (
+    AA_TO_IDX, VOCAB_DOMAIN, VOCAB_PTM, VOCAB_LOCALIZATION, aa3_to_1,
+    LOCALIZATION_FEATURE_TYPES, PTM_EXCLUDED_FEATURE_TYPES, DISULFIDE_BOND_TYPE,
+)
 
-# Static amino acid alphabet (This does not change between training and prediction)
-AA_LIST = ['A', 'R', 'N', 'D', 'C', 'Q', 'E', 'G', 'H', 'I', 'L', 'K', 'M', 'F', 'P', 'S', 'T', 'W', 'Y', 'V']
-AA_TO_IDX = {aa: idx for idx, aa in enumerate(AA_LIST)}
-AA_TO_IDX['X'] = 20
-
-def assign_keyword_direct(text_list, vocab, device, batch_size=256):
-    """
-    Maps UniProt keywords (domains, PTMs, localizations) to a closed vocabulary of SapBERT embeddings using cosine similarity.
-    Args:
-        text_list (list of str): List of keywords to be mapped.
-        vocab (list of str): Closed vocabulary of SapBERT embeddings.
-        device (torch.device): Device to run the model on.
-        batch_size (int): Batch size for processing.
-    Returns:
-        dict: Mapping of each keyword in text_list to the closest keyword in vocab.
-    """
-    if not text_list:
-        return {}
-        
-    model_name = "cambridgeltl/SapBERT-from-PubMedBERT-fulltext"
-    tokenizer = AutoTokenizer.from_pretrained(model_name)
-    model = AutoModel.from_pretrained(model_name).to(device)
-    model.eval()
-    
-    def get_embeddings(texts):
-        """
-        Processes a list of texts in batches and returns their embeddings using the SapBERT model.
-        Args:
-            texts (list of str): List of texts to be embedded.
-        Returns:
-            np.ndarray: Array of embeddings for the input texts.
-        """
-        embeddings = []
-        for i in range(0, len(texts), batch_size):
-            batch_texts = texts[i:i+batch_size]
-            inputs = tokenizer(batch_texts, padding=True, truncation=True, max_length=64, return_tensors="pt")
-            inputs = {k: v.to(device) for k, v in inputs.items()}
-            with torch.no_grad():
-                outputs = model(**inputs)
-                batch_emb = outputs.last_hidden_state[:, 0, :].cpu().numpy()
-                embeddings.append(batch_emb)
-        return np.vstack(embeddings)
-    
-    vocab_embeddings = get_embeddings(vocab)
-    elementos_embeddings = get_embeddings(text_list)
-    
-    matriz_similitud = cosine_similarity(elementos_embeddings, vocab_embeddings)
-    indices_mas_cercanos = np.argmax(matriz_similitud, axis=1)
-    
-    return {elem: vocab[idx] for elem, idx in zip(text_list, indices_mas_cercanos)}
+PTM_GRAPH_UNKNOWN = (float("nan"),) * 3  # dist_min, count_in_radius, density -- unknown (no valid structure)
 
 
-def create_batch_parser():
-    """
-    Manages command-line arguments for the SenseBERT prediction script.
-    Returns:
-        argparse.ArgumentParser: Configured argument parser for the script.
-    """
-    parser = argparse.ArgumentParser(description="Predict all possible single-point mutations for a protein using SenseBERT.")
-    parser.add_argument('-p', '--protein', type=str, required=True, help="UniProt Accession or Entry Name")
+def decide_structure(protein_id, reference_df, mutations):
+    """Structure for the protein's 3D / PTM-graph features, with the training criterion:
+    if the protein is in the training corpus, the structure_source stored there (so the
+    features are computed exactly as in training); otherwise create_dataset.choose_structure
+    over `mutations` (nomenclature strings; only WT letter + position are used).
+    Returns (struct_map, uses_interface, structure_source)."""
+    if reference_df is not None and "structure_source" in reference_df.columns:
+        rows = reference_df[reference_df["Protein_ID"] == protein_id]
+        if len(rows) > 0:
+            source = structure_source_of(rows)
+            struct_map, uses_interface = load_structure(protein_id, source)
+            return struct_map, uses_interface, source
+    return choose_structure(protein_id, mutations)
+
+def create_parser():
+    parser = argparse.ArgumentParser(description="Inference script for SenseBERT tailored to exact EVE ASM column structures.")
+    parser.add_argument('-p', '--protein', type=str, required=True, help="UniProt Protein Accession (e.g., P23945) OR Entry Name (e.g., FSHR_HUMAN)")
+    parser.add_argument('-m', '--mutation', type=str, required=True, help="Mutation in nomenclature format (e.g., D567N)")
     parser.add_argument('--esm_model', type=str, required=True, help="Path to local ESM model .pt file")
-    parser.add_argument('--weights', type=str, required=True, help="Path to SenseBERT weights")
-    parser.add_argument('--output_csv', type=str, default="pathogenic_landscape.csv", help="Output path for the filtered CSV")
-    parser.add_argument('--threshold', type=float, default=0.5, help="Pathogenicity threshold to filter variants")
-    parser.add_argument('--batch_size', type=int, default=64, help="Batch size for SenseBERT inference")
+    parser.add_argument('--weights', type=str, required=True, help="Path to SenseBERT best_model.pth weights")
+    parser.add_argument('--scores_db', type=str, required=True, help="Path to the saved CSV/PKL containing all training database scores for percentile extraction")
+    parser.add_argument('--reference_pickle', type=str, required=True, help="Path to the full corpus PKL produced by create_dataset.py (must contain 'esm_score_raw'), used to reproduce the StandardScaler that was applied to esm_score at training time. esm_score is not fed to the model itself (see model.py) but is still reported/used for diagnostics -- this keeps it on the same scale as the training dataframe")
+
+    parser.add_argument('--eve_db', type=str, default="/missense-analysis/custom_layer_esm/modelo_proteinas/AM_scores/variant_files/", help="Path to the directory containing individual EVE score CSV files")
+    parser.add_argument('--ptm_graph_radius', type=int, default=5, help="Hop-count radius for the ptm_graph_count_radius feature (default: 5)")
     parser.add_argument('--device', type=str, choices=['cuda', 'cpu'], default='cpu')
     return parser
 
+def silent_evaluate(*args, **kwargs):
+    """
+    Decorator used to silently run SenseBERT prediction function
+    """
+    with open(os.devnull, "w") as fnull:
+        with contextlib.redirect_stdout(fnull):
+            return evaluate_model(*args, **kwargs)
+
+def fetch_uniprot_data(protein_input):
+    """
+    Fetches full sequence, technical features, and standardized entry name
+    Supports both UniProt Accession IDs (P23945) and Entry Names (FSHR_HUMAN).
+    Args:
+    protein_input (str, required=True): UniProt Accession ID or Entry Name
+    Returns:
+    sequence: Full amino acid sequence
+    features: Dictionary containing functional data (domains, variants, etc.)
+    protein_name: Standardized protein entry name (FSHR_HUMAN)
+    """
+    is_entry_name = "_" in protein_input
+    
+    # Manages API request depending on the input
+    if is_entry_name:
+        url = f"https://rest.uniprot.org/uniprotkb/search?query=id:{protein_input}&format=json&size=1"
+    else:
+        url = f"https://rest.uniprot.org/uniprotkb/{protein_input}.json"
+        
+    # Raises error if string is not valid or data does not exist in UniProt
+    res = requests.get(url)
+    if res.status_code != 200:
+        print(f"Error fetching UniProt data for input: {protein_input}")
+        sys.exit(1)
+        
+    data = res.json()
+    
+    if is_entry_name:
+        results = data.get('results', [])
+        if not results:
+            print(f"❌ No UniProt entry found matching the name: {protein_input}")
+            sys.exit(1)
+        data = results[0]
+
+    sequence = data.get('sequence', {}).get('value', None)
+    features = data.get('features', [])
+    protein_name = data.get('uniProtkbId', None)
+    return sequence, features, protein_name
+
+def extract_structural_features(features, v_begin):
+    """Processes UniProt features to isolate the specific context of the mutation position.
+    Args:
+    features: Dictionary containing functional data (domains, variants, etc.)
+    v_begin: Mutated position in the aa chain
+    Returns:
+    current_ptm: Closest PTM from the mutation site
+    distance_to_ptm: Distance from mutation site to current_ptm
+    current_domain: Functional domain in which mutation site is located
+    current_loc: Subcellular localization of the mutation site
+    """
+    localizations, ptms, domains = [], [], []
+    
+    for f in features:
+        if "location" not in f or "start" not in f["location"]: continue
+        try:
+            start = int(f["location"]["start"]["value"])
+            end = int(f["location"]["end"]["value"])
+        except (ValueError, KeyError):
+            continue
+
+        if start != end:
+            if f['type'] in LOCALIZATION_FEATURE_TYPES:
+                localizations.append((f["type"], f.get("description", ""), start, end))
+            elif f['type'] == "Topological domain" and f.get("description", "") in LOCALIZATION_FEATURE_TYPES:
+                localizations.append((f["description"], f["description"], start, end))
+            elif f['type'] == DISULFIDE_BOND_TYPE:
+                ptms.append((f["type"], f.get("description", ""), start, end))
+            else:
+                domains.append(f)
+        elif f['type'] not in PTM_EXCLUDED_FEATURE_TYPES:
+            ptms.append((f["type"], f.get("description", ""), start, end))
+
+    distance_to_ptm = float('inf')
+    current_ptm, current_domain, current_loc = None, None, None
+
+    for loc_type, desc, start, end in localizations:
+        if start <= v_begin <= end: current_loc = f"{loc_type}: {desc}"
+    for f in domains:
+        if int(f["location"]["start"]["value"]) <= v_begin <= int(f["location"]["end"]["value"]):
+            current_domain = f"{f['type']}: {f.get('description', '')}"
+    for ptm_type, desc, start, end in ptms:
+        if ptm_type != "Disulfide bond":
+            if start <= v_begin <= end:
+                distance_to_ptm = 0
+                current_ptm = f"{ptm_type}: {desc}"
+            else:
+                new_dist = min(abs(v_begin - start), abs(v_begin - end))
+                if new_dist < distance_to_ptm:
+                    distance_to_ptm = new_dist
+                    current_ptm = f"{ptm_type}: {desc}"
+
+    return current_ptm, distance_to_ptm, current_domain, current_loc
+
+
 def main():
-    parser = create_batch_parser()
+    parser = create_parser()
     args = parser.parse_args()
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     
-    print(f"🧬 Fetching data for protein: {args.protein}...")
-    full_seq, features, protein_name = fetch_uniprot_data(args.protein)
-    if not full_seq:
+    # Parsing Mutation Info. Mutation must be in the standard format A123B
+    try:
+        wt_aa = args.mutation[0]
+        mut_aa = args.mutation[-1]
+        v_begin = int(args.mutation[1:-1])
+    except Exception:
+        print("❌ Error parsing nomenclature. Use standard format like 'D567N'.")
         sys.exit(1)
-        
-    seq_len = len(full_seq)
+
+    print(f"🧬 Extracting annotations for input token '{args.protein}' - {args.mutation}...")
+    full_seq, features, protein_name = fetch_uniprot_data(args.protein)
     
-    # --- STEP 1: Structural Extraction and 3D Interactions ---
-    raw_domains, raw_ptms, raw_locs = [], [], []
-    position_raw_data = {}
-    
-    # 🌟 We obtain the AlphaFold/PDB 3D map for the protein
+    if not full_seq or v_begin > len(full_seq):
+        print("❌ Invalid mutation index for the retrieved protein sequence.")
+        sys.exit(1)
+
+    # Extract Structural Context from UniProt
+    current_ptm, distance_to_ptm, current_domain, current_loc = extract_structural_features(features, v_begin)
+
+    # Training corpus: needed for the structure decision and the esm_score standardization
+    print(f"Loading reference corpus: {args.reference_pickle}...")
+    reference_df = pd.read_pickle(args.reference_pickle) if args.reference_pickle.endswith(('.pkl', '.pkl.gz')) else pd.read_csv(args.reference_pickle)
+
+    # Extract 3D graph structural features (closeness/betweenness/salt-bridge centrality)
+    # from the same structure training used (create_dataset.choose_structure)
     print("Extracting 3D graph structural features...")
-    struct_map_3d = extract_3d_structural_features(args.protein)
-    
-    print("Extracting raw annotations per residue position...")
-    for pos_idx in range(seq_len):
-        v_begin = pos_idx + 1
-        current_ptm, distance_to_ptm, current_domain, current_loc = extract_structural_features(features, v_begin)
-        
-        ptm_str = current_ptm or "Unknown"
-        dom_str = current_domain or "Unknown"
-        loc_str = current_loc or "Unknown"
-        dist_ptm = distance_to_ptm if distance_to_ptm != float('inf') else 999.0
-        
-        # 🌟 We extract 3D values if available at the position (1-based), or assign zeros
-        struct_info = struct_map_3d.get(v_begin, {}) if struct_map_3d else {}
-        closeness_val = struct_info.get("closeness_3d", 0.0)
-        betweenness_val = struct_info.get("betweenness_3d", 0.0)
-        salt_val = struct_info.get("salt_bridge_3d", 0)
-        interface_val = struct_info.get("is_interface", 0)
-        
-        # We save everything in the per-residue dictionary
-        position_raw_data[pos_idx] = (
-            dom_str, ptm_str, loc_str, dist_ptm,
-            closeness_val, betweenness_val, salt_val, interface_val
-        )
-        
-        if dom_str != "Unknown": raw_domains.append(dom_str)
-        if ptm_str != "Unknown": raw_ptms.append(ptm_str)
-        if loc_str != "Unknown": raw_locs.append(loc_str)
+    struct_map_3d, uses_interface, structure_source = decide_structure(args.protein, reference_df, [args.mutation])
+    print(f"Structure: {structure_source}")
+    vals_3d = residue_3d_values(struct_map_3d, uses_interface, v_begin, wt_aa)
+    closeness_val = vals_3d["closeness_3d"]
+    betweenness_val = vals_3d["betweenness_3d"]
+    salt_val = vals_3d["salt_bridge_3d"]
+    interface_val = vals_3d["is_interface_3d"]
 
+    # Extract graph-based PTM proximity features (hop-distance to every PTM on the protein)
+    print("Extracting graph-based PTM proximity features...")
+    with tempfile.TemporaryDirectory(prefix="ptm_graph_") as ptm_work_dir:
+        ptm_graph_map = get_protein_ptm_graph_features(args.protein, Path(ptm_work_dir), radius=args.ptm_graph_radius,
+                                                       structure_source=structure_source)
+    # None = no valid structure; a residue absent from the map is not modeled -> unknown too.
+    # A protein without PTMs comes back with (inf, 0, 0), i.e. a known "no PTM".
+    ptm_graph_vals = (ptm_graph_map or {}).get(v_begin, PTM_GRAPH_UNKNOWN)
 
-    # --- STEP 2: Weights Loading and Dynamic Adaptation of Official Mappings ---
-    print("Loading SenseBERT training weights and metadata...")
-    checkpoint = torch.load(args.weights, map_location="cpu", weights_only=False)
-    state_dict = checkpoint["state_dict"] if "state_dict" in checkpoint else checkpoint
+    # Creating DataFrame
+    single_entry = {
+        "Protein_ID": args.protein,
+        "Nomenclature": args.mutation,
+        "Nearest_PTM": current_ptm if current_ptm else "Unknown",
+        "Distance_to_Nearest_PTM": distance_to_ptm,  # inf = protein without PTM sites (flagged in SenseBERT)
+        "Domain_Affected": current_domain if current_domain else "Unknown",
+        "Localization_Affected": current_loc if current_loc else "Unknown"
+    }
+    df_infer = pd.DataFrame([single_entry])
 
-    # 💾 We retrieve the official mappings with which the model was trained
-    loc_mapping = checkpoint.get('loc_mapping')
-    domain_mapping = checkpoint.get('domain_mapping')
-    ptm_mapping = checkpoint.get('ptm_mapping')
-
-    if loc_mapping is None or domain_mapping is None or ptm_mapping is None:
-        raise ValueError(
-            "❌ Critical Error: This checkpoint does not contain the mapping structures ('loc_mapping', 'domain_mapping', 'ptm_mapping'). "
-            "Make sure to save them in the checkpoint dictionary during training to avoid erroneous predictions."
-        )
-
-    # We rebuild the vocabulary containers ordered exactly by their real IDs
-    vocab_domain_real = sorted(domain_mapping, key=domain_mapping.get)
-    vocab_ptm_real = sorted(ptm_mapping, key=ptm_mapping.get)
-    vocab_localization_real = sorted(loc_mapping, key=loc_mapping.get)
-
-    # 🎯 Robust extraction of vocab_size directly from state_dict layers
-    embedding_key = [k for k in state_dict.keys() if 'tokenizer' in k and 'weight' in k]
-    if embedding_key:
-        target_vocab_size = state_dict[embedding_key[0]].shape[0]
-        print(f"🎯 Vocab_size extracted directly from binary weights: {target_vocab_size}")
-    else:
-        raw_vocab = checkpoint.get("vocab_size", 26)
-        target_vocab_size = raw_vocab() if callable(raw_vocab) else raw_vocab
-
-    # 🎯 Recovery of ESM dimension
-    esm_key = [k for k in state_dict.keys() if 'esm' in k and 'weight' in k]
-    if esm_key:
-        target_dim = state_dict[esm_key[0]].shape[1] if len(state_dict[esm_key[0]].shape) > 1 else state_dict[esm_key[0]].shape[0]
-    else:
-        raw_dim = checkpoint.get("esm_dim", 834)
-        target_dim = raw_dim() if callable(raw_dim) else raw_dim
-
-    print(f"🎯 Model geometry verified: esm_dim={target_dim} and vocab_size={target_vocab_size}")
-
-
-    # --- STEP 3: Classification of Semantic Concepts in Single Batch (SapBERT) ---
-    print("🧠 Processing unique terms through SapBERT (Single Batch execution)...")
-    map_domains = assign_keyword_direct(list(set(raw_domains)), vocab_domain_real, device)
-    map_ptms = assign_keyword_direct(list(set(raw_ptms)), vocab_ptm_real, device)
-    map_locs = assign_keyword_direct(list(set(raw_locs)), vocab_localization_real, device)
-    
-    map_domains["Unknown"], map_ptms["Unknown"], map_locs["Unknown"] = "Unknown", "Unknown", "Unknown"
-
-
-    # --- STEP 4: Loading Wild-Type ESM Model ---
-    print("Running ESM Model for wild-type sequence representations...")
+    # Run ESM-1v for Representation and Score Extraction
+    print("Running ESM Model...")
     model_esm, alphabet = esm.pretrained.load_model_and_alphabet(args.esm_model)
     model_esm.eval().to(device)
     
-    truncated_seq = full_seq[:1022] if seq_len > 1022 else full_seq
-    batch_converter = alphabet.get_batch_converter()
-    _, _, batch_tokens = batch_converter([("protein", truncated_seq)])
-    batch_tokens = batch_tokens.to(device)
-    
-    with torch.no_grad():
-        results = model_esm(batch_tokens, repr_layers=[33])
-        full_repr = results["representations"][33][0].cpu()
-        full_logits = results["logits"][0].cpu()
-        
-    # --- STEP 5: Indexed Mapping per Residue ---
-    position_embeddings = {}
-    position_concepts = {}
-    position_windows = {}
+    # Last ESM layer, on the same window as create_dataset.py (centred on the mutation
+    # for proteins longer than ESM's 1022-residue limit)
+    repr_layer = model_esm.num_layers
+    esm_out = esm_residue_outputs(model_esm, alphabet, full_seq, [v_begin], repr_layer, device)
 
-    for pos_idx in range(seq_len):
-        if pos_idx < len(truncated_seq):
-            emb = full_repr[pos_idx + 1].numpy().astype(np.float16)
-            if len(emb) != target_dim:
-                emb = np.interp(np.linspace(0, 1, target_dim), np.linspace(0, 1, len(emb)), emb).astype(np.float16)
-        else:
-            emb = np.zeros(target_dim, dtype=np.float16)
-        position_embeddings[pos_idx] = emb
+    if v_begin in esm_out:
+        residue_repr, token_logits = esm_out[v_begin]
+        embedding = residue_repr.numpy().astype(np.float16)
+        log_probs = torch.log_softmax(token_logits.float(), dim=-1)
+        wt_idx = alphabet.get_idx(wt_aa)
+        mt_idx = alphabet.get_idx(mut_aa)
+        esm_score = (log_probs[mt_idx] - log_probs[wt_idx]).item()
+    else:
+        embedding = np.zeros(model_esm.embed_dim, dtype=np.float16)
+        esm_score = 0.0
 
-        dom_str, ptm_str, loc_str, dist_ptm, _, _, _, _ = position_raw_data[pos_idx]
-        
-        mapped_dom = map_domains.get(dom_str, "Unknown")
-        mapped_ptm = map_ptms.get(ptm_str, "Unknown")
-        mapped_loc = map_locs.get(loc_str, "Unknown")
-        
-        # We obtain indices using the exact training order recovered from the checkpoint
-        dom_idx = vocab_domain_real.index(mapped_dom) if mapped_dom in vocab_domain_real else domain_mapping.get("Unknown", 0)
-        ptm_idx = vocab_ptm_real.index(mapped_ptm) if mapped_ptm in vocab_ptm_real else ptm_mapping.get("Unknown", 0)
-        loc_idx = vocab_localization_real.index(mapped_loc) if mapped_loc in vocab_localization_real else loc_mapping.get("Unknown", 0)
-        
-        position_concepts[pos_idx] = {"indices": [dom_idx, ptm_idx, loc_idx], "distance": dist_ptm}
+    df_infer['esm_embedding'] = [embedding]
+    df_infer['esm_score_raw'] = esm_score
 
-        radius = 10
-        start = max(0, pos_idx - radius)
-        end = min(seq_len, pos_idx + radius)
-        fragment = full_seq[start:end]
-        sequence_window_str = ("X" * max(0, radius - pos_idx)) + fragment + ("X" * (20 - (len(fragment) + max(0, radius - pos_idx))))
-        position_windows[pos_idx] = [AA_TO_IDX.get(aa, 20) for aa in sequence_window_str[:20]]
+    # Standardize esm_score the SAME way create_dataset.py did before training (raw
+    # log-likelihood-ratio -> z-score). That StandardScaler is never persisted, so we
+    # reproduce its mean/std from the original corpus pickle. esm_score is not fed to
+    # the model (see model.py) but is kept on a training-matched scale for diagnostics
+    # (see utils.compute_esm_score_stats).
+    print("Standardizing esm_score using the reference corpus...")
+    esm_mean, esm_std = compute_esm_score_stats(reference_df)
+    df_infer['esm_score'] = (esm_score - esm_mean) / esm_std
 
-    # --- STEP 6: Full Combinatorics of Mutations ---
-    mutations_to_process = []
-    for pos_idx in range(seq_len):
-        wt_aa = full_seq[pos_idx]
-        
-        # We retrieve the annotated and structural information for this position
-        (dom_str, ptm_str, loc_str, dist_ptm,
-         closeness_val, betweenness_val, salt_val, interface_val) = position_raw_data[pos_idx]
+    # Vocabulary Mapping (Concept Categorization)
+    df_infer["Domain_Affected"] = assign_keyword(df_infer, VOCAB_DOMAIN, "Domain_Affected", args.device)
+    df_infer["Nearest_PTM"] = assign_keyword(df_infer, VOCAB_PTM, "Nearest_PTM", args.device)
+    df_infer["Localization_Affected"] = assign_keyword(df_infer, VOCAB_LOCALIZATION, "Localization_Affected", args.device)
 
-        if pos_idx < len(truncated_seq):
-            token_logits = full_logits[pos_idx + 1]
-            log_probs = torch.log_softmax(token_logits.float(), dim=-1)
-            wt_idx_esm = alphabet.get_idx(wt_aa)
-        else:
-            log_probs = None
 
-        for mut_aa in AA_LIST:
-            if mut_aa == wt_aa: continue
-            
-            if log_probs is not None:
-                esm_score = (log_probs[alphabet.get_idx(mut_aa)] - log_probs[wt_idx_esm]).item()
-            else:
-                esm_score = 0.0
+    # Model geometry is read from the checkpoint itself. train.py saves a dict
+    # {'state_dict': ..., 'esm_dim': ..., mappings}; plain state_dicts are accepted too.
+    print("Inspecting SenseBERT checkpoint...")
+    checkpoint = torch.load(args.weights, map_location="cpu", weights_only=False)
+    state_dict = checkpoint["state_dict"] if isinstance(checkpoint, dict) and "state_dict" in checkpoint else checkpoint
+    state_dict = {k.replace("module.", ""): v for k, v in state_dict.items()}
 
-            mutations_to_process.append({
-                "nomenclature": f"{wt_aa}{pos_idx + 1}{mut_aa}",
-                "pos_idx": pos_idx,
-                "wt_aa_idx": AA_TO_IDX.get(wt_aa, 20),
-                "mut_aa_idx": AA_TO_IDX.get(mut_aa, 20),
-                "esm_score": esm_score,
-                # 🌟 Required keys for Step 7 list comprehension
-                "closeness_3d": closeness_val,
-                "betweeness_3d": betweenness_val,
-                "salt_bridge_3d": salt_val,
-                "is_interface_3d": interface_val
-            })
+    target_dim = state_dict["esm_projection.0.weight"].shape[1]
+    target_vocab_size = state_dict["global_tokenizer.weight"].shape[0]
+    print(f"Entry vector expected with dim = {target_dim}")
+    print(f"Vocabulary expected with dim = {target_vocab_size}")
 
-    # --- STEP 7: Dataset and SenseBERT Initialization ---
-    print(f"Building Dataset for {len(mutations_to_process)} variants...")
+    # The model consumes raw ESM representations (no PCA). A mismatch means the
+    # checkpoint was trained on a different ESM model, or on the old PCA-reduced
+    # embeddings -- there is no valid way to adapt the vector, so stop here.
+    if len(embedding) != target_dim:
+        print(f"❌ ESM model gives {len(embedding)}-dim embeddings but the checkpoint expects {target_dim}. "
+              "Use the same ESM model as in training, or retrain the checkpoint (checkpoints from "
+              "before the PCA removal expect PCA-reduced embeddings and cannot be used).")
+        sys.exit(1)
+
+    # Categorical indices are fixed by constants.py, so the checkpoint's tokenizer must
+    # match them exactly; older checkpoints used data-dependent indices.
+    if target_vocab_size != categorical_vocab_size():
+        print(f"❌ Checkpoint vocabulary size {target_vocab_size} != {categorical_vocab_size()} expected from "
+              "constants.py. The checkpoint was trained with other categorical indices; retrain it.")
+        sys.exit(1)
+
+    # Residue graph, only if the checkpoint was trained with it: built on the fly for this
+    # protein, on the same structure as the 3D features above (protein_graph.py)
+    uses_graph = any(k.startswith("graph_encoder.") for k in state_dict)
+    graph_kwargs = {}
+    if uses_graph:
+        print("Building residue graph...")
+        residue_graph = build_protein_graph(
+            full_seq, download_uniprot_features(args.protein), struct_map_3d, uses_interface, structure_source
+        )
+        graph_kwargs = dict(graph_store={args.protein: residue_graph},
+                            protein_ids=[args.protein, args.protein], residue_positions=[v_begin, v_begin])
+
+    # Dataset creation
+    print("Building DataLoader based on class MutationEffectDataset...")
+
+    wt_aa_idx = AA_TO_IDX.get(wt_aa, 20)
+    mut_aa_idx = AA_TO_IDX.get(mut_aa, 20)
+
+    # Sequence window around the mutation site (same definition as training)
+    sequence_window_idxs = [AA_TO_IDX.get(aa, 20) for aa in sequence_window(full_seq, v_begin)]
+
+    # Mapping contextual features to their vocabularies, with the same fixed
+    # constants.py-based indices used in training (utils.vocab_mapping)
+    domain_mapping = vocab_mapping(VOCAB_DOMAIN)
+    ptm_mapping = vocab_mapping(VOCAB_PTM)
+    loc_mapping = vocab_mapping(VOCAB_LOCALIZATION)
+
+    domain_idx = domain_mapping.get(df_infer['Domain_Affected'].iloc[0], 0)
+    ptm_idx = ptm_mapping.get(df_infer['Nearest_PTM'].iloc[0], 0)
+    loc_idx = loc_mapping.get(df_infer['Localization_Affected'].iloc[0], 0)
+
+    # Dataset instantiation
     inference_dataset = MutationEffectDataset(
-        esm_reprs=[position_embeddings[m["pos_idx"]] for m in mutations_to_process],
-        esm_scores=[m["esm_score"] for m in mutations_to_process],
-        ptm_type_labels=[position_concepts[m["pos_idx"]]["indices"][1] for m in mutations_to_process],
-        domain_labels=[position_concepts[m["pos_idx"]]["indices"][0] for m in mutations_to_process],
-        loc_labels=[position_concepts[m["pos_idx"]]["indices"][2] for m in mutations_to_process],
-        effect_labels=[0.0] * len(mutations_to_process),
-        distance_to_ptm=[position_concepts[m["pos_idx"]]["distance"] for m in mutations_to_process],
-        wt_amino_acid=[m["wt_aa_idx"] for m in mutations_to_process],
-        mut_amino_acid=[m["mut_aa_idx"] for m in mutations_to_process],
-        num_loc=len(vocab_localization_real),
-        num_dom=len(vocab_domain_real),
-        phenotype_labels=[0] * len(mutations_to_process),
-        raw_esm_scores=[m["esm_score"] for m in mutations_to_process],
-        sequence_windows=[position_windows[m["pos_idx"]] for m in mutations_to_process],
-        closeness=[m["closeness_3d"] for m in mutations_to_process],
-        betweenness=[m["betweeness_3d"] for m in mutations_to_process],
-        salt_bridge=[m["salt_bridge_3d"] for m in mutations_to_process],
-        is_interface=[m["is_interface_3d"] for m in mutations_to_process]
+        esm_reprs=[df_infer['esm_embedding'].iloc[0], df_infer['esm_embedding'].iloc[0]],
+        esm_scores=[df_infer['esm_score'].iloc[0], df_infer['esm_score'].iloc[0]],
+        ptm_type_labels=[ptm_idx, ptm_idx],
+        domain_labels=[domain_idx, domain_idx],
+        loc_labels=[loc_idx, loc_idx],
+        effect_labels=[0.0, 0.0],  
+        distance_to_ptm=[df_infer['Distance_to_Nearest_PTM'].iloc[0], df_infer['Distance_to_Nearest_PTM'].iloc[0]],
+        wt_amino_acid=[wt_aa_idx, wt_aa_idx],
+        mut_amino_acid=[mut_aa_idx, mut_aa_idx],
+        num_loc=len(loc_mapping) - 1,
+        num_dom=len(domain_mapping) - 1,
+        phenotype_labels=[0, 0],
+        raw_esm_scores=[df_infer['esm_score_raw'].iloc[0], df_infer['esm_score_raw'].iloc[0]],
+        sequence_windows=[sequence_window_idxs, sequence_window_idxs],
+        closeness=[closeness_val, closeness_val],
+        betweenness=[betweenness_val, betweenness_val],
+        salt_bridge=[salt_val, salt_val],
+        is_interface=[interface_val, interface_val],
+        ptm_graph_features=[list(ptm_graph_vals), list(ptm_graph_vals)],
+        **graph_kwargs,
     )
-    
-    loader = torch.utils.data.DataLoader(inference_dataset, batch_size=args.batch_size, shuffle=False)
 
-    sense_model = SenseBERT(esm_dim=int(target_dim), total_vocab_size=int(target_vocab_size))
+    single_loader = torch.utils.data.DataLoader(inference_dataset, batch_size=2, shuffle=False)
+
+    # Model inicialization and inference
+    print("Loading SenseBERT with training weights")
+    sense_model = SenseBERT(esm_dim=target_dim, total_vocab_size=target_vocab_size, use_graph=uses_graph)
     sense_model.load_state_dict(state_dict)
     sense_model.eval().to(device)
+    print("Model ready for inference")
 
-    print("Running batch predictions through SenseBERT...")
+    print("Starting inference...")
     criterion_dummy = nn.BCEWithLogitsLoss()
     
-    # We correctly unpack all outputs of the model
-    _, _, _, all_probabilities, all_concepts = silent_evaluate(sense_model, loader, criterion_dummy, device)
+    _, _, _, tot_probs, _ = silent_evaluate(sense_model, single_loader, criterion_dummy, device)
+    probability = float(tot_probs[0])
 
-    # --- STEP 8: Extreme Pathogenic Filtering ---
-    pathogenic_records = []
-    for idx, prob in enumerate(all_probabilities):
-        #if prob > args.threshold:
-            mut_data = mutations_to_process[idx]
+    eve_score_found = None
+    
+    if protein_name is not None:
+        expected_csv_path = os.path.join(args.eve_db, f"{protein_name}.csv")
+        print(f"Searching evolution map file (EVE scores): {expected_csv_path}...")
+        
+        if os.path.exists(expected_csv_path):
+            try:
+                # Carga del CSV individual de EVE
+                df_protein_eve = pd.read_csv(expected_csv_path, low_memory=False)
                 
-            # 🌟 CORRECTLY EXTRACTED: We extract the numerical vector refined by the neural network
-            # We convert to a readable list rounding activations to 4 decimal places
-            concept_vector_pred = [round(float(c), 4) for c in all_concepts[idx]]
+                # Buscamos la mutación haciendo coincidir de forma estricta sus tres propiedades segregadas
+                match_row = df_protein_eve[
+                    (df_protein_eve['wt_aa'] == wt_aa) & 
+                    (df_protein_eve['position'].astype(int) == v_begin) & 
+                    (df_protein_eve['mt_aa'] == mut_aa)
+                ]
+                
+                if not match_row.empty:
+                    # Extraemos el valor real desde la columna 'EVE_scores_ASM' tal como indicaste
+                    eve_score_found = float(match_row['EVE_scores_ASM'].iloc[0])
+                    print(f"Mutation found in EVE database with score = {eve_score_found:.4f}")
+                else:
+                    print(f"File '{protein_name}.csv' exists, but does not contain the variant '{args.mutation}'.")
+            except Exception as e:
+                print(f"Exception reading CSV EVE file {e}")
+        else:
+            print(f"File '{protein_name}.csv' not found")
+    else:
+        print(f"Protein entry name is not valid")
+
+    # Load Database scores for statistics
+    db_scores = pd.read_pickle(args.scores_db) if args.scores_db.endswith('.pkl') else pd.read_csv(args.scores_db) # to compare with other SenseBERT scores
+    
+    print("\n" + "="*50)
+    print("                  INFERENCE RESULTS                     ")
+    print("="*50)
+    print(f"Mutation Analyzed: {protein_name if protein_name else args.protein} - {args.mutation}")
+    print(f"SenseBERT Pathogenicity Probability Score: {probability:.4f}")
+
+    # Inference: Double if EVE score is available, single otherwise
+    if eve_score_found is None:
+        all_sb_probs = db_scores['SenseBERT_prob'].values 
+        percentile = (all_sb_probs < probability).mean() * 100
+        
+        print(f"Mode: Single Inference (SenseBERT Only - No EVE Reference Mapping)")
+        print(f"This mutation is more pathogenic than {percentile:.2f}% of the mutations in the training database.")
+    
+    else:
+        print(f"Mode: Dual Inference Enabled (SenseBERT + MSAs via Direct EVE File)")
+        print(f"EVE Score: {eve_score_found:.4f}")
+        
+        # Benign point filter to calculate Mahalanobis distance
+        df_benign_global = db_scores[db_scores['Real_Label'] == 0][['EVE_scores', 'SenseBERT_prob']].dropna()
+        
+        if len(df_benign_global) > 2:
+            centroid_benign = df_benign_global.mean().values
+            covariance_matrix = df_benign_global.cov().values
+            inv_covariance = np.linalg.inv(covariance_matrix)
             
-            pathogenic_records.append({
-                "nomenclatura": mut_data["nomenclature"],
-                "SenseBERT_score": round(float(prob), 4),
-                "vector_conceptos": concept_vector_pred  # 🎯 We save the real neural concepts
-            })
+            mutation_point = np.array([eve_score_found, probability])
+            d_mahalanobis = mahalanobis(mutation_point, centroid_benign, inv_covariance)
+            
+            print(f"Calculated Mahalanobis distance to global benign cluster: {d_mahalanobis:.4f}")
+            
+            all_distances = []
+            for idx, row in df_benign_global.iterrows():
+                all_distances.append(mahalanobis(row.values, centroid_benign, inv_covariance))
                 
-    df_output = pd.DataFrame(pathogenic_records)
-    df_output.to_csv(args.output_csv, index=False)
-    print(f"✅ Landscape processing done! Saved {len(df_output)} pathogenic mutations into '{args.output_csv}'.")
+            distance_percentile = (np.array(all_distances) < d_mahalanobis).mean() * 100
+            
+            # Distance of the mutation to benign centroid
+            print(f"According to the bidimensional representation, this mutation is more pathogenic than {distance_percentile:.2f}% of benign mutations")
+        else:
+            print("Insufficient global benign mutations found in the scores database to compute covariance.")
 
 if __name__ == "__main__":
     main()
