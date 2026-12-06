@@ -3,12 +3,14 @@
 valid_cluster.py
 ===========================================================================
 Pipeline para la validación funcional de clusters de SenseBERT:
-1. Búsqueda en PubMed/PMC para separar mutaciones descritas vs. no descritas.
-   Solo se consideran ground truth las mutaciones con evidencia ROBUSTA en
-   UniProt (códigos ECO experimentales con curación manual, ver ROBUST_ECO_CODES),
-   tanto variantes naturales como mutagénesis dirigida.
-2. Soft voting con ensamble de 3 LLMs para determinar el fenotipo experimental
-   (solo sobre mutaciones con evidencia robusta).
+1. Separar mutaciones descritas vs. no descritas. Solo son ground truth las
+   mutaciones con evidencia CURADA: UniProt con código ECO experimental de
+   curación manual (ver ROBUST_ECO_CODES) o mutagénesis curada en GPCRdb.
+   Los textos salen de PubMed (abstracts) y PMC (texto completo), y solo se
+   conservan las frases que nombran la mutación.
+2. Etiqueta funcional: por reglas sobre las medidas cuantitativas de GPCRdb
+   (expresión, actividad basal, cambio de respuesta) si las hay; si no, soft
+   voting calibrado de 3 modelos NLI sobre esas frases.
    Si no hay suficiente certeza o la evidencia es ambigua, se marca como NO descrita.
 3. Imputación de fenotipo en mutaciones no descritas mediante k-NN en el espacio
    de conceptos normalizado (L2), usando exclusivamente semillas biológicamente funcionales.
@@ -118,6 +120,34 @@ LABEL_TO_CLASS = {
     "structural pathogenic disruption or destabilizing misfolding": "structural_pathogenic",
     "structural benign variant with wild-type behavior": "structural_benign"
 }
+
+NLI_HYPOTHESIS = "The biological effect of this mutation in the receptor is {}."
+
+# Premisas sin contenido para la calibración contextual (Zhao et al., 2021): la probabilidad
+# que cada modelo da a cada etiqueta con ellas es su sesgo a priori, y se divide por ella.
+CONTENT_FREE_PREMISES = ["N/A", "The receptor.", "This mutation was studied."]
+
+
+def _build_keyword_pattern():
+    """Un único regex con todas las keywords, de la más larga a la más corta. finditer devuelve
+    coincidencias sin solapamiento, así que una frase cuenta una sola vez y para su keyword más
+    larga ("constitutively activating mutation" ya no suma también "activating mutation")."""
+    kw_to_cat = {}
+    for cat, kws in TAXONOMY_KEYWORDS.items():
+        for kw in kws:
+            kw_to_cat.setdefault(kw.lower(), cat)
+    alternation = "|".join(re.escape(kw) for kw in sorted(kw_to_cat, key=len, reverse=True))
+    return re.compile(r"\b(?:" + alternation + r")\b"), kw_to_cat
+
+
+KEYWORD_PATTERN, KEYWORD_TO_CLASS = _build_keyword_pattern()
+
+
+def count_keywords(text_lower: str) -> dict:
+    counts = {cat: 0 for cat in TAXONOMY_KEYWORDS}
+    for m in KEYWORD_PATTERN.finditer(text_lower):
+        counts[KEYWORD_TO_CLASS[m.group(0)]] += 1
+    return counts
 
 # Diccionario bidireccional / mapeos estándar de GPCRs
 GENE_TO_UNIPROT = {
@@ -481,6 +511,125 @@ def lookup_uniprot_evidence(accession: str, mutation: str) -> dict:
     return {field: [] for field in _empty_evidence_entry()}
 
 
+# =============================================================================
+# GPCRdb: MUTAGÉNESIS CURADA DE LA LITERATURA
+# =============================================================================
+# UniProt solo recoge unas pocas mutaciones por receptor con evidencia ECO
+# experimental (21 variantes + 5 MUTAGEN para FSHR). GPCRdb cura a mano los
+# experimentos de mutagénesis publicados en GPCRs (252 mutaciones de FSHR en
+# 61 artículos), cada uno con su PMID y, cuando el artículo lo da, valores
+# cuantitativos relativos al WT: expresión en membrana, actividad basal y
+# cambio en la respuesta funcional o en la unión del ligando.
+GPCRDB_MUTANTS_URL = "https://gpcrdb.org/services/mutants/{entry}/"
+GPCRDB_CACHE = {}
+
+# Umbrales para etiquetar por reglas a partir de los valores de GPCRdb.
+# Expresión y actividad basal en % del WT; exp_fold_change es negativo si la
+# respuesta del mutante cae (p.ej. -10 = 10 veces menor que el WT).
+GPCRDB_BASAL_GAIN = 150.0      # actividad basal >= 150% del WT -> activación constitutiva
+GPCRDB_LOW_EXPRESSION = 50.0   # expresión en membrana < 50% del WT -> defecto estructural/tráfico
+GPCRDB_NORMAL_EXPRESSION = 70.0
+GPCRDB_LOSS_FOLD = 5.0         # respuesta o unión >= 5 veces menor -> fallo de señalización
+GPCRDB_NEUTRAL_FOLD = 2.0      # todas las medidas dentro de 2 veces del WT -> benigna
+
+
+def _num(val) -> float:
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def get_gpcrdb_mutations(gene: str) -> dict:
+    """Descarga una vez los mutantes de GPCRdb del receptor y los indexa como
+    "D567G" -> {"pmids": [...], "records": [...]}. GPCRdb usa 0 para "sin dato"."""
+    entry = f"{str(gene).lower()}_human"
+    if entry in GPCRDB_CACHE:
+        return GPCRDB_CACHE[entry]
+    by_mut = {}
+    try:
+        r = requests.get(GPCRDB_MUTANTS_URL.format(entry=entry), headers={"Accept": "application/json"}, timeout=30)
+        if r.ok:
+            for rec in r.json():
+                key = f"{rec.get('mutation_from', '')}{rec.get('mutation_pos', '')}{rec.get('mutation_to', '')}"
+                item = by_mut.setdefault(key, {"pmids": [], "records": []})
+                item["records"].append(rec)
+                pmid = str(rec.get("reference", "") or "").strip()
+                if pmid.isdigit() and pmid not in item["pmids"]:
+                    item["pmids"].append(pmid)
+            print(f"GPCRdb {entry}: {len(by_mut)} mutaciones con datos experimentales")
+        else:
+            print(f"[Aviso] GPCRdb no devolvió datos para {entry} (HTTP {r.status_code})")
+    except Exception as e:
+        print(f"[Aviso] No se pudo consultar GPCRdb para {entry}: {e}")
+    GPCRDB_CACHE[entry] = by_mut
+    return by_mut
+
+
+def lookup_gpcrdb(gene: str, mutation: str) -> dict:
+    gpcrdb_map = get_gpcrdb_mutations(gene)
+    for syn in [mutation] + get_mutation_synonyms(mutation):
+        if syn in gpcrdb_map:
+            return gpcrdb_map[syn]
+    return {"pmids": [], "records": []}
+
+
+def gpcrdb_rule_label(records: list):
+    """Etiqueta funcional a partir de las medidas cuantitativas de GPCRdb, o None
+    si no hay medidas o son ambiguas (entonces decide el NLI sobre el texto).
+    Orden: activación constitutiva > defecto de expresión > pérdida de respuesta > benigna."""
+    expr = [_num(r.get("opt_receptor_expression")) for r in records]
+    expr = [v for v in expr if v > 0]
+    basal = [_num(r.get("opt_basal_activity")) for r in records]
+    basal = [v for v in basal if v > 0]
+    folds = [_num(r.get("exp_fold_change")) for r in records if r.get("exp_func")]
+    folds = [v for v in folds if v != 0]
+
+    med_expr = float(np.median(expr)) if expr else None
+    med_basal = float(np.median(basal)) if basal else None
+
+    if med_basal is not None and med_basal >= GPCRDB_BASAL_GAIN:
+        return "promiscous_activation"
+    if med_expr is not None and med_expr < GPCRDB_LOW_EXPRESSION:
+        return "structural_pathogenic"
+    if folds and min(folds) <= -GPCRDB_LOSS_FOLD:
+        return "signaling_failure"
+    if (folds and all(abs(f) <= GPCRDB_NEUTRAL_FOLD for f in folds)
+            and (med_expr is None or med_expr >= GPCRDB_NORMAL_EXPRESSION)):
+        return "structural_benign"
+    return None
+
+
+# =============================================================================
+# EXTRACCIÓN DE FRASES QUE MENCIONAN LA MUTACIÓN
+# =============================================================================
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z(\[])")
+
+
+def mutation_mention_pattern(mutation: str):
+    syns = sorted(set(get_mutation_synonyms(mutation)), key=len, reverse=True)
+    alternation = "|".join(re.escape(s) for s in syns)
+    return re.compile(r"(?<![A-Za-z0-9])(?:" + alternation + r")(?![A-Za-z0-9])", re.IGNORECASE)
+
+
+def extract_mutation_sentences(texts: list, mutation: str, context: int = 1, max_chars: int = 1800) -> str:
+    """Devuelve solo las frases que nombran la mutación (más `context` frases a cada lado).
+    Antes se pasaba al NLI el comienzo de todos los abstracts concatenados, que casi
+    nunca hablan de la mutación concreta, sobre todo los hits de PMC, cuya mención está
+    en el texto completo y no en el abstract."""
+    pattern = mutation_mention_pattern(mutation)
+    picked = []
+    for text in texts:
+        sentences = _SENTENCE_SPLIT.split(text)
+        keep = set()
+        for i, s in enumerate(sentences):
+            if pattern.search(s):
+                keep.update(range(max(0, i - context), min(len(sentences), i + context + 1)))
+        if keep:
+            picked.append(" ".join(sentences[i] for i in sorted(keep)))
+    return " \n ".join(picked)[:max_chars]
+
+
 def _esearch(db: str, term: str, retmax: int, sort: str = "relevance") -> list:
     _ncbi_throttle()
     url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
@@ -501,40 +650,90 @@ def _esearch(db: str, term: str, retmax: int, sort: str = "relevance") -> list:
     return []
 
 
-def _pmc_ids_to_pmids(pmc_ids: list) -> list:
-    """Convierte IDs de PMC (hits de texto completo) a PMIDs vía elink, para
-    poder recuperar después el abstract correspondiente con efetch/pubmed."""
-    if not pmc_ids:
+def _elink(dbfrom: str, db: str, ids: list) -> list:
+    """Convierte IDs entre bases de NCBI (pmc -> pubmed o pubmed -> pmc) vía elink."""
+    if not ids:
         return []
     _ncbi_throttle()
     url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/elink.fcgi"
     params = {
-        "dbfrom": "pmc",
-        "db": "pubmed",
-        "id": ",".join(pmc_ids),
+        "dbfrom": dbfrom,
+        "db": db,
+        "id": ",".join(ids),
         "retmode": "json",
         "email": "pipeline@research.org"
     }
-    pmids = []
+    out = []
     try:
         r = requests.get(url, params=params, timeout=8)
         if r.ok:
-            linksets = r.json().get("linksets", [])
-            for ls in linksets:
+            for ls in r.json().get("linksets", []):
                 for linksetdb in ls.get("linksetdbs", []):
-                    pmids.extend(linksetdb.get("links", []))
+                    if linksetdb.get("linkname") in (f"{dbfrom}_{db}", None):
+                        out.extend(linksetdb.get("links", []))
     except Exception:
         pass
-    return [str(p) for p in pmids]
+    return list(dict.fromkeys(str(p) for p in out))
 
 
-def search_pubmed_pmc(gene: str, clean_id: str, mutation: str, max_articles: int = 15) -> tuple:
-    # 1. PMIDs directos desde la caché de UniProt para ESTA mutación concreta
-    api_pmids = lookup_uniprot_evidence(clean_id, mutation)["pmids"]
+def _pmc_ids_to_pmids(pmc_ids: list) -> list:
+    return _elink("pmc", "pubmed", pmc_ids)
 
-    # 2. Construir la query ampliando el gen con sus alias/nombres completos
-    #    (muchos artículos citan "FSH receptor" y no "FSHR", por ejemplo) y
-    #    generando más sinónimos de la mutación.
+
+def _fetch_pubmed_abstracts(pmids: list) -> list:
+    if not pmids:
+        return []
+    _ncbi_throttle()
+    url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+    params = {"db": "pubmed", "id": ",".join(pmids), "retmode": "xml", "email": "pipeline@research.org"}
+    abstracts = []
+    try:
+        r = requests.get(url, params=params, timeout=12)
+        if r.ok:
+            root = ET.fromstring(r.content)
+            for article in root.findall(".//PubmedArticle"):
+                title = " ".join(t.text or "" for t in article.findall(".//ArticleTitle"))
+                text = " ".join("".join(n.itertext()) for n in article.findall(".//AbstractText"))
+                if text.strip():
+                    abstracts.append(f"{title} {text}".strip())
+    except Exception:
+        pass
+    return abstracts
+
+
+def _fetch_pmc_fulltexts(pmc_ids: list) -> list:
+    """Texto completo de PMC (solo los artículos open access lo incluyen; del resto
+    llega solo el front matter). Las mutaciones suelen citarse en resultados y
+    figuras, no en el abstract."""
+    if not pmc_ids:
+        return []
+    _ncbi_throttle()
+    url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+    params = {"db": "pmc", "id": ",".join(pmc_ids), "retmode": "xml", "email": "pipeline@research.org"}
+    texts = []
+    try:
+        r = requests.get(url, params=params, timeout=30)
+        if r.ok:
+            root = ET.fromstring(r.content)
+            for article in root.findall(".//article"):
+                paras = ["".join(p.itertext()) for p in article.iter() if p.tag in ("p", "title", "caption")]
+                text = " ".join(t.strip() for t in paras if t and t.strip())
+                if text:
+                    texts.append(text)
+    except Exception:
+        pass
+    return texts
+
+
+def search_pubmed_pmc(gene: str, clean_id: str, mutation: str, max_articles: int = 15,
+                      extra_pmids: list = None) -> tuple:
+    """Devuelve (frases que nombran la mutación, PMIDs recuperados).
+    Fuentes de PMIDs: UniProt y GPCRdb para esta mutación (enlace mutación-artículo
+    curado) y búsqueda en PubMed (abstracts) y PMC (texto completo)."""
+    # 1. PMIDs curados: UniProt + los que pase el llamador (GPCRdb)
+    curated_pmids = list(lookup_uniprot_evidence(clean_id, mutation)["pmids"]) + list(extra_pmids or [])
+
+    # 2. Query: alias del gen AND sinónimos de la mutación
     gene_terms = GENE_ALIASES.get(gene, [gene])
     gene_query = " OR ".join(f'"{g}"' for g in gene_terms)
     synonyms = get_mutation_synonyms(mutation)
@@ -543,54 +742,26 @@ def search_pubmed_pmc(gene: str, clean_id: str, mutation: str, max_articles: int
 
     pubmed_pmids = _esearch("pubmed", term_str, retmax=max_articles)
 
-    # 3. Búsqueda complementaria en PMC (texto completo). Muchas mutaciones
-    #    solo se mencionan en resultados/tablas del cuerpo del artículo y
-    #    nunca aparecen en el abstract, así que el buscador de solo-abstracts
-    #    (pubmed) las pierde. Aquí buscamos en PMC y traemos de vuelta los
-    #    PMIDs equivalentes para poder recuperar sus abstracts.
+    # 3. PMC busca en el texto completo, donde se citan la mayoría de mutaciones
     pmc_hits = _esearch("pmc", term_str, retmax=max_articles)
     pmc_pmids = _pmc_ids_to_pmids(pmc_hits)
 
-    # 4. Si la búsqueda estricta (gen AND mutación) no dio nada, relajar:
-    #    permitir que la mutación aparezca junto a cualquier alias del gen,
-    #    sin exigir todas las palabras del nombre completo (más recall, más
-    #    riesgo de falsos positivos, pero luego el LLM filtra el fenotipo).
-    if not pubmed_pmids and not pmc_pmids:
-        relaxed_term = f"({gene}) AND ({mut_query})"
-        pubmed_pmids = _esearch("pubmed", relaxed_term, retmax=max_articles)
-
-    # Combinar PMIDs únicos específicos de ESTA mutación
     all_pmids = list(dict.fromkeys(
-        list(pubmed_pmids) + list(pmc_pmids) + list(api_pmids)
+        list(curated_pmids) + list(pubmed_pmids) + list(pmc_pmids)
     ))[:max_articles]
 
-    if not all_pmids:
+    if not all_pmids and not pmc_hits:
         return "", []
 
-    # 5. Descargar los abstracts de los papers específicos de la mutación
-    _ncbi_throttle()
-    efetch_url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
-    fetch_params = {
-        "db": "pubmed",
-        "id": ",".join(all_pmids),
-        "retmode": "xml",
-        "email": "pipeline@research.org"
-    }
+    # 4. Textos: abstracts de todos los PMIDs y texto completo de PMC de los hits y de
+    #    los PMIDs curados que tengan versión en PMC
+    abstracts = _fetch_pubmed_abstracts(all_pmids)
+    pmc_ids = list(dict.fromkeys(list(pmc_hits) + _elink("pubmed", "pmc", curated_pmids)))[:max_articles]
+    fulltexts = _fetch_pmc_fulltexts(pmc_ids)
 
-    abstracts = []
-    try:
-        r_fetch = requests.get(efetch_url, params=fetch_params, timeout=12)
-        if r_fetch.ok:
-            root = ET.fromstring(r_fetch.content)
-            for article in root.findall(".//PubmedArticle"):
-                nodes = article.findall(".//AbstractText")
-                text = " ".join([n.text for n in nodes if n.text])
-                if text:
-                    abstracts.append(text)
-    except Exception:
-        pass
+    # 5. Solo las frases que nombran la mutación llegan al NLI
+    return extract_mutation_sentences(abstracts + fulltexts, mutation), all_pmids
 
-    return " \n ".join(abstracts), all_pmids
 
 # =============================================================================
 # ENSEMBLE LLM CALIBRADO CON KEYWORDS (SOFT VOTING)
@@ -605,49 +776,62 @@ class LLMEnsembleVoting:
         print("Cargando RoBERTa-large...")
         self.roberta = pipeline("zero-shot-classification", model="FacebookAI/roberta-large-mnli", device=dev)
         self.models = [self.deberta, self.bart, self.roberta]
+        self.model_names = ["deberta", "bart", "roberta"]
+
+        # Sesgo a priori de cada modelo hacia cada etiqueta, medido con premisas sin contenido
+        self.label_priors = []
+        for name, model in zip(self.model_names, self.models):
+            prior = {cat: 0.0 for cat in SEED_CLASSES}
+            for premise in CONTENT_FREE_PREMISES:
+                for cat, p in self._class_probs(model, premise).items():
+                    prior[cat] += p / len(CONTENT_FREE_PREMISES)
+            self.label_priors.append(prior)
+            print(f"  Prior de {name} (premisa sin contenido): "
+                  + ", ".join(f"{c}={p:.2f}" for c, p in prior.items()))
+
+    @staticmethod
+    def _class_probs(model, text: str) -> dict:
+        res = model(text, candidate_labels=CANDIDATE_LABELS, hypothesis_template=NLI_HYPOTHESIS, multi_label=False)
+        return {LABEL_TO_CLASS[label]: score for label, score in zip(res["labels"], res["scores"])}
 
     def ensemble_vote(self, text: str):
+        """Devuelve (clase, confianza, detalles). detalles guarda las keywords contadas y las
+        probabilidades del NLI ya calibradas, para diagnosticar qué componente decide la clase."""
+        details = {}
         if not text or len(text.strip()) < 30:
-            return "unknown", 0.0
+            return "unknown", 0.0, details
 
-        text_lower = text.lower()
-
-        # 1. Conteo de keywords biomédicas
-        kw_scores = {cat: 0 for cat in TAXONOMY_KEYWORDS}
-        for cat, kw_list in TAXONOMY_KEYWORDS.items():
-            for kw in kw_list:
-                if re.search(r'\b' + re.escape(kw) + r'\b', text_lower):
-                    kw_scores[cat] += 1
+        # 1. Conteo de keywords biomédicas (sin solapamientos)
+        kw_scores = count_keywords(text.lower())
+        details.update({f"kw_{cat}": n for cat, n in kw_scores.items()})
 
         # Si solo tiene menciones de incertidumbre, se queda como unknown (no descrita)
         if kw_scores["unknown"] > 0 and sum(kw_scores[c] for c in SEED_CLASSES) == 0:
-            return "unknown", 0.0
+            return "unknown", 0.0, details
 
-        # 2. Inferencia Zero-Shot (Soft Voting) sobre las clases funcionales
+        # 2. Zero-shot NLI con calibración contextual, y soft voting ponderado por la
+        #    confianza de cada modelo (Algoritmo 1 del paper)
         sample = text[:1800]
-        votes = {cat: 0.0 for cat in LABEL_TO_CLASS.values()}
-        total_weight = 0.0
-
-        for model in self.models:
+        model_probs, model_conf = [], []
+        for model, prior in zip(self.models, self.label_priors):
             try:
-                res = model(
-                    sample,
-                    candidate_labels=CANDIDATE_LABELS,
-                    hypothesis_template="The biological effect of this mutation in the receptor is {}.",
-                    multi_label=False
-                )
-                for label, score in zip(res["labels"], res["scores"]):
-                    internal_cat = LABEL_TO_CLASS[label]
-                    votes[internal_cat] += score
-                    total_weight += score
+                raw = self._class_probs(model, sample)
             except Exception:
                 continue
+            cal = {cat: raw[cat] / max(prior[cat], 1e-6) for cat in SEED_CLASSES}
+            z = sum(cal.values())
+            cal = {cat: v / z for cat, v in cal.items()}
+            model_probs.append(cal)
+            model_conf.append(max(cal.values()))
 
-        if total_weight == 0.0:
-            return "unknown", 0.0
+        if not model_probs:
+            return "unknown", 0.0, details
+
+        weights = np.array(model_conf) / sum(model_conf)
+        probs = {cat: float(sum(w * p[cat] for w, p in zip(weights, model_probs))) for cat in SEED_CLASSES}
+        details.update({f"nli_{cat}": p for cat, p in probs.items()})
 
         # 3. Fusión de probabilidades con priors de keywords
-        probs = {cat: votes[cat] / total_weight for cat in votes}
         for cat in SEED_CLASSES:
             count = kw_scores.get(cat, 0)
             if count > 0:
@@ -655,12 +839,13 @@ class LLMEnsembleVoting:
 
         best_effect = max(probs, key=probs.get)
         confidence = probs[best_effect] / sum(probs.values())
+        details["nli_only_effect"] = max(SEED_CLASSES, key=lambda c: details[f"nli_{c}"])
 
         # Si la confianza es baja (< 0.35 para 4 clases), no forzamos etiqueta: queda NO descrita
         if confidence < 0.35:
-            return "unknown", float(confidence)
+            return "unknown", float(confidence), details
 
-        return best_effect, float(confidence)
+        return best_effect, float(confidence), details
 
 
 # =============================================================================
@@ -685,6 +870,12 @@ def assign_non_described_by_concept_space(df: pd.DataFrame, X_concepts_norm: np.
     X_described = X_concepts_norm[described_mask]
     described_effects = df.loc[described_mask, "described_effect"].values
 
+    # Cada voto se divide por la frecuencia de su clase entre las semillas: sin esto, la clase
+    # mayoritaria gana casi todos los votos de 15 vecinos y todas las imputaciones salen de ella.
+    seed_counts = pd.Series(described_effects).value_counts()
+    print("  Semillas por clase:", seed_counts.to_dict())
+    class_balance = {c: 1.0 / seed_counts[c] for c in seed_counts.index}
+
     k = min(n_neighbors, n_desc)
     knn = NearestNeighbors(n_neighbors=k, metric="euclidean")
     knn.fit(X_described)
@@ -704,7 +895,7 @@ def assign_non_described_by_concept_space(df: pd.DataFrame, X_concepts_norm: np.
 
         class_weights = {c: 0.0 for c in SEED_CLASSES}
         for eff, w in zip(neighbor_effs, weights):
-            class_weights[eff] += w
+            class_weights[eff] += w * class_balance[eff]
 
         total_w = sum(class_weights.values())
         best_effect = max(class_weights, key=class_weights.get)
@@ -728,6 +919,9 @@ def main():
     parser.add_argument("-d", "--device", default="cuda", choices=["cuda", "cpu"])
     parser.add_argument("-m", "--max-articles", default=15, type=int, help="Máximo de artículos (PMIDs) a recuperar por mutación")
     parser.add_argument("--eco-obo", default="eco.obo", help="Ruta a eco.obo (se descarga si no existe)")
+    parser.add_argument("--include-literature", action="store_true",
+                        help="Contar también como descritas las mutaciones sin evidencia curada (UniProt/GPCRdb) "
+                             "cuyas frases en la literatura dan una etiqueta clara")
     args = parser.parse_args()
 
     global ROBUST_ECO_CODES
@@ -767,6 +961,10 @@ def main():
     eco_code_records = []
     source_records = []
     curated_effect_records = []
+    vote_details = []
+    gpcrdb_pmid_records = []
+    label_sources = []
+    evidence_texts = []
 
     print(f"\nProcesando {len(df_eval)} mutaciones con PubMed + LLMs...")
     for idx, row in df_eval.iterrows():
@@ -774,15 +972,26 @@ def main():
         gene, clean_id = resolve_gene_and_accession(row, args.input)
         resolved_genes.append(gene)
 
-        lit_text, pmids = search_pubmed_pmc(gene, clean_id, nom, max_articles=args.max_articles)
+        gpcrdb_ev = lookup_gpcrdb(gene, nom)
+        rule_effect = gpcrdb_rule_label(gpcrdb_ev["records"])
+
+        lit_text, pmids = search_pubmed_pmc(gene, clean_id, nom, max_articles=args.max_articles,
+                                            extra_pmids=gpcrdb_ev["pmids"])
         pmid_records.append(";".join(pmids))
+        gpcrdb_pmid_records.append(";".join(gpcrdb_ev["pmids"]))
 
         uniprot_ev = lookup_uniprot_evidence(clean_id, nom)
         has_robust = len(uniprot_ev["robust_pmids"]) > 0
+        has_gpcrdb = len(gpcrdb_ev["pmids"]) > 0
         robust_pmid_records.append(";".join(uniprot_ev["robust_pmids"]))
         eco_code_records.append(";".join(uniprot_ev["eco_codes"]))
-        evidence_levels.append("robust" if has_robust else ("weak" if pmids else "none"))
-        source_records.append(";".join(uniprot_ev["sources"]))
+        if has_robust or has_gpcrdb:
+            evidence_levels.append("curated")
+        elif lit_text:
+            evidence_levels.append("literature")  # frases que nombran la mutación, sin curación
+        else:
+            evidence_levels.append("weak" if pmids else "none")
+        source_records.append(";".join(list(uniprot_ev["sources"]) + (["gpcrdb"] if has_gpcrdb else [])))
         curated_effect_records.append(" | ".join(uniprot_ev["robust_descriptions"]))
 
         # El efecto curado de la mutagénesis (validado experimentalmente) va al
@@ -794,24 +1003,29 @@ def main():
             )
             lit_text = f"{curated} \n {lit_text}"
 
-        # Mutación descrita (ground truth) SOLO si tiene evidencia ECO robusta en
-        # UniProt, papers recuperados y el LLM extrae un fenotipo funcional claro.
-        # Las variantes con evidencia débil se tratan como no descritas y se
-        # imputan por k-NN.
-        if has_robust and len(pmids) > 0 and len(lit_text.strip()) >= 30:
-            effect, conf = ensemble.ensemble_vote(lit_text)
-            if effect in SEED_CLASSES:
-                is_described_flags.append(True)
-                described_effects.append(effect)
-                soft_confidences.append(conf)
-            else:
-                is_described_flags.append(False)
-                described_effects.append(None)
-                soft_confidences.append(0.0)
-        else:
-            is_described_flags.append(False)
-            described_effects.append(None)
-            soft_confidences.append(0.0)
+        # Mutación descrita (ground truth) si tiene evidencia curada (UniProt con ECO
+        # robusto o GPCRdb) y una etiqueta funcional clara:
+        #   1. por reglas sobre las medidas cuantitativas de GPCRdb, si las hay;
+        #   2. si no, por el NLI sobre las frases que nombran la mutación.
+        # Con --include-literature también cuentan las mutaciones sin curación cuyas
+        # frases en la literatura dan una etiqueta clara (más recall, más ruido).
+        details = {}
+        effect, conf, label_source = None, 0.0, ""
+        eligible = has_robust or has_gpcrdb or (args.include_literature and bool(lit_text))
+        if eligible and rule_effect is not None:
+            effect, conf, label_source = rule_effect, 1.0, "gpcrdb_rule"
+        elif eligible and len(lit_text.strip()) >= 30:
+            nli_effect, nli_conf, details = ensemble.ensemble_vote(lit_text)
+            if nli_effect in SEED_CLASSES:
+                effect, conf, label_source = nli_effect, nli_conf, "nli"
+        # Diagnóstico: lo que diría la regla aunque el NLI decida, y viceversa
+        details["gpcrdb_rule_effect"] = rule_effect
+        is_described_flags.append(effect is not None)
+        described_effects.append(effect)
+        soft_confidences.append(conf)
+        label_sources.append(label_source)
+        evidence_texts.append(lit_text)
+        vote_details.append(details)
 
         if (idx + 1) % 50 == 0 or (idx + 1) == len(df_eval):
             print(f"Progreso: {idx + 1}/{len(df_eval)} mutaciones analizadas.")
@@ -819,6 +1033,7 @@ def main():
     df_eval["Resolved_Gene"] = resolved_genes
     df_eval["PMIDs"] = pmid_records
     df_eval["Robust_PMIDs"] = robust_pmid_records
+    df_eval["GPCRdb_PMIDs"] = gpcrdb_pmid_records
     df_eval["ECO_codes"] = eco_code_records
     df_eval["evidence_level"] = evidence_levels
     df_eval["UniProt_sources"] = source_records
@@ -826,9 +1041,19 @@ def main():
     df_eval["is_described"] = is_described_flags
     df_eval["described_effect"] = described_effects
     df_eval["llm_confidence"] = soft_confidences
+    df_eval["label_source"] = label_sources
+    df_eval["evidence_sentences"] = evidence_texts
+    # Diagnóstico por mutación: keywords contadas (kw_*), probabilidades NLI calibradas (nli_*)
+    # y la clase que daría el NLI sin las keywords (nli_only_effect)
+    details_df = pd.DataFrame(vote_details, index=df_eval.index)
+    df_eval = pd.concat([df_eval, details_df], axis=1)
 
     print("\nNivel de evidencia:", df_eval["evidence_level"].value_counts().to_dict())
-    print(f"Ground truth (evidencia robusta + fenotipo claro): {int(df_eval['is_described'].sum())}")
+    print(f"Ground truth (evidencia curada + fenotipo claro): {int(df_eval['is_described'].sum())}")
+    print("Origen de la etiqueta:", df_eval.loc[df_eval["is_described"], "label_source"].value_counts().to_dict())
+    print("Clases de las descritas:", df_eval["described_effect"].value_counts().to_dict())
+    if "nli_only_effect" in df_eval.columns:
+        print("Clase según el NLI sin keywords:", df_eval["nli_only_effect"].value_counts().to_dict())
 
     # Inicializar columnas de predicción: las descritas conservan su fenotipo experimental
     df_eval["predicted_effect"] = df_eval["described_effect"]
@@ -857,9 +1082,27 @@ def main():
 
     all_counts = []
     all_normalized = []
+    described_counts = []
     metrics_list = []
 
+    # Las etiquetas imputadas por k-NN salen del mismo espacio de conceptos que los clusters, así
+    # que su acuerdo con los clusters es circular. La validación independiente es solo la de
+    # las mutaciones descritas (etiquetas de la literatura).
+    df_described = df_eval[df_eval["is_described"] == True]
+
     for col in cluster_cols:
+        if len(df_described) > 0:
+            ct_desc = pd.crosstab(
+                df_described[col],
+                df_described["described_effect"],
+                rownames=["Cluster_ID"],
+                colnames=["Described_Effect"],
+                margins=True,
+                margins_name="Total"
+            ).reset_index()
+            ct_desc.insert(0, "K_Resolution", col)
+            described_counts.append(ct_desc)
+
         # Frecuencias absolutas
         ct_counts = pd.crosstab(
             df_filtered[col],
@@ -909,6 +1152,8 @@ def main():
         pd.concat(all_counts, ignore_index=True).to_csv(contingency_dir / "Contingency_all_K_counts.csv", index=False)
     if all_normalized:
         pd.concat(all_normalized, ignore_index=True).to_csv(contingency_dir / "Contingency_all_K_by_column.csv", index=False)
+    if described_counts:
+        pd.concat(described_counts, ignore_index=True).to_csv(contingency_dir / "Contingency_described_only_counts.csv", index=False)
     if metrics_list:
         pd.DataFrame(metrics_list).to_csv(out_dir / "clustering_metrics.csv", index=False)
         print(f"Métricas y tablas consolidadas guardadas en: {out_dir}")

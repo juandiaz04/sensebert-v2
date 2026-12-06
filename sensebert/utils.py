@@ -16,7 +16,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from tqdm import tqdm
-from sensebert.model import MutationEffectDataset, SenseBERT
+from sensebert.model import MutationEffectDataset, SenseBERT, MLM_IGNORE_INDEX
 from torch.utils.data import DataLoader
 import pandas as pd
 from sklearn.model_selection import train_test_split, GroupShuffleSplit, StratifiedGroupKFold
@@ -29,15 +29,18 @@ from sensebert.protein_graph import compute_graph_3d_stats
 # Order matches MutationEffectDataset.wt_features_3d and SenseBERT's recon target
 STRUCTURE_3D_COLS = ['closeness_3d', 'betweenness_3d', 'salt_bridge_3d', 'is_interface_3d']
 PTM_DISTANCE_COLS = ['Distance_to_Nearest_PTM', 'ptm_graph_dist_min', 'ptm_graph_count_radius', 'ptm_graph_density']
-from sklearn.metrics import f1_score, average_precision_score
+from sklearn.metrics import f1_score, average_precision_score, roc_auc_score
+from scipy.stats import spearmanr
 import os
 import glob
 import shutil
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from bioservices import UniProt
 import requests
+from sensebert import http_cache
 
 def batch_variance_regularization(concepts, target_std=0.5, eps=1e-4):
     """VICReg-style variance term: penalizes every concept neuron whose standard
@@ -72,7 +75,7 @@ def loss_fn(outputs, targets, probs, concepts, criterion, device, epoch=0,
     2. Concept correlation penalty: Calculates the covariance matrix of the learned concepts in the batch and penalizes cross-correlations (off-diagonal) to encourage each neuron to learn something different and avoid redundant concepts.
     3. Batch variance penalty (VICReg-style): Discourages the concept space from collapsing by penalizing neurons whose value barely changes across the batch. Its weight is annealed in linearly over `variance_warmup_epochs` so it does not fight early learning of the primary binary task.
     Penalties 2 and 3 are computed on the NORMALIZED concepts returned by SenseBERT.forward, so they cannot be satisfied by just shrinking the activations.
-    4. Reconstruction penalty (optional, only active if recon_pred/recon_target are provided): trains the "free" concept neurons (model.SenseBERT) against structural/evolutionary features, since they receive no gradient from the binary head otherwise.
+    4. Objective of the "free" concept neurons (optional, only active if recon_pred/recon_target are provided), since they receive no gradient from the binary head otherwise: MSE against the structural features (free_objective="recon", float targets) or cross-entropy on the masked context token (free_objective="mlm", integer targets). Both are weighted by `recon_weight`.
     This is necessary because the dimensionality of ESM is much larger than that of the other features, and those embeddings already represent very powerful predictions by themselves. We want the model to attend to the other features to refine those predictions.
     """
 
@@ -119,7 +122,13 @@ def loss_fn(outputs, targets, probs, concepts, criterion, device, epoch=0,
     # the others. Rows/dimensions excluded here still fully participate in loss_base,
     # loss_orthogonality and loss_variance above -- this is not a
     # row-level dropna.
-    if recon_pred is not None and recon_target is not None:
+    if recon_pred is not None and recon_target is not None and not torch.is_floating_point(recon_target):
+        # MLM objective (SenseBERT(free_objective="mlm")): class indices of the masked
+        # tokens, MLM_IGNORE_INDEX for the samples where nothing was masked
+        if (recon_target != MLM_IGNORE_INDEX).any():
+            loss_mlm = F.cross_entropy(recon_pred, recon_target, ignore_index=MLM_IGNORE_INDEX)
+            total_loss = total_loss + recon_weight * loss_mlm
+    elif recon_pred is not None and recon_target is not None:
         valid_mask = ~torch.isnan(recon_target)
         if valid_mask.any():
             loss_recon = F.mse_loss(recon_pred[valid_mask], recon_target[valid_mask])
@@ -406,25 +415,47 @@ def ptm_distance_array(df):
     return pd.to_numeric(df["Distance_to_Nearest_PTM"], errors="coerce").to_numpy(dtype=float)
 
 
-def fetch_sequences_batch(protein_ids, batch_size=90, retry_batch_size=20, request_delay=0.2):
+def fetch_sequence_single(accession, attempts=4):
+    """Canonical sequence of ONE accession from its UniProt entry (/uniprotkb/<acc>.json,
+    the same URL create_dataset.py downloads, so it is usually already in the download
+    cache). Retries transient failures (network, 429, 5xx) with exponential backoff.
+    Returns the sequence, or None if UniProt has no such entry or keeps failing."""
+    url = f"https://rest.uniprot.org/uniprotkb/{accession}.json"
+    for attempt in range(attempts):
+        try:
+            r = http_cache.get(url, timeout=30)
+            if r.status_code == 200:
+                return r.json().get("sequence", {}).get("value") or None
+            if r.status_code in (400, 404):
+                return None  # definitive: no such entry
+        except Exception:
+            pass
+        time.sleep(2 ** attempt)
+    return None
+
+
+def fetch_sequences_batch(protein_ids, batch_size=90, retry_batch_size=20, request_delay=0.2,
+                          batch_attempts=3, single_workers=8):
     """Bulk-fetches canonical UniProt FASTA sequences for many accessions per request,
     instead of one request per protein (14k proteins one-by-one would mean 14k round
     trips). Uses UniProt's /uniprotkb/stream endpoint with an OR'd accession query.
+    That endpoint intermittently answers HTTP 500 to perfectly valid batches, so:
+      1. each batch is retried `batch_attempts` times with exponential backoff;
+      2. a batch that keeps failing is split into chunks of `retry_batch_size`;
+      3. every accession still missing is fetched ONE BY ONE from its entry
+         (fetch_sequence_single, `single_workers` in parallel), which is the endpoint
+         create_dataset.py already used, hence mostly a disk-cache hit.
     Args:
     protein_ids (iterable): UniProt accessions (isoform suffixes like '-2' are stripped).
-    batch_size (int): Accessions per request (default: 90 -- large OR queries, e.g. the
-    previous default of 200, can exceed UniProt's URL-length/query-complexity limits
-    and get rejected outright; unlike a per-protein failure, a rejected BATCH silently
-    drops every accession in it, which is what produced far fewer sequences than
-    expected proteins).
-    retry_batch_size (int): If a batch fails, retry it split into chunks of this size
-    (default: 20) instead of giving up on the whole batch -- narrows down which
-    accessions specifically are the problem instead of losing all of them.
+    batch_size (int): Accessions per request (default: 90 -- large OR queries can exceed
+    UniProt's URL-length/query-complexity limits and get rejected outright).
+    retry_batch_size (int): Chunk size for the retry of a failed batch (default: 20).
     request_delay (float): Seconds to sleep between requests, to avoid hammering the API.
+    batch_attempts (int): Attempts per batch / chunk before giving up on it (default: 3).
+    single_workers (int): Parallel workers for the one-by-one fallback (default: 8).
     Returns:
-    dict: {accession: sequence}. Accessions UniProt didn't return (retired, typo,
-    non-UniProt identifier, etc.) are simply absent -- the caller decides how to
-    handle those (e.g. treat as their own singleton cluster).
+    dict: {accession: sequence}. Accessions UniProt has no entry for (retired, typo,
+    non-UniProt identifier) are absent -- the caller decides how to handle them.
     """
     def parse_fasta(text, into):
         for record in text.split(">")[1:]:
@@ -435,39 +466,49 @@ def fetch_sequences_batch(protein_ids, batch_size=90, retry_batch_size=20, reque
             into[accession] = "".join(seq_lines)
 
     def fetch_chunk(chunk):
+        """True if the chunk was fetched (sequences added), False after every attempt failed."""
         query = " OR ".join(f"accession:{pid}" for pid in chunk)
         url = f"https://rest.uniprot.org/uniprotkb/stream?query={query}&format=fasta"
-        r = requests.get(url, timeout=60)
-        return r
+        for attempt in range(batch_attempts):
+            try:
+                r = http_cache.get(url, timeout=60)
+                if r.status_code == 200:
+                    parse_fasta(r.text, sequences)
+                    return True
+                if r.status_code not in (429, 500, 502, 503, 504):
+                    return False  # not transient: retrying the same query is useless
+            except Exception:
+                pass
+            time.sleep(2 ** attempt)
+        return False
 
     clean_ids = sorted({str(p).split('-')[0].strip() for p in protein_ids})
     sequences = {}
     n_batches = -(-len(clean_ids) // batch_size)
+    failed_batches = 0
 
     for bi, i in enumerate(range(0, len(clean_ids), batch_size), 1):
         chunk = clean_ids[i:i + batch_size]
-        try:
-            r = fetch_chunk(chunk)
-            if r.status_code == 200 and r.text.strip():
-                parse_fasta(r.text, sequences)
-            else:
-                print(f"⚠️ Sequence batch {bi}/{n_batches} failed (HTTP {r.status_code}, {len(chunk)} accessions, url_len={len(r.url) if hasattr(r, 'url') else '?'}): {r.text[:200]!r} -- retrying in smaller chunks")
-                for j in range(0, len(chunk), retry_batch_size):
-                    sub_chunk = chunk[j:j + retry_batch_size]
-                    try:
-                        r2 = fetch_chunk(sub_chunk)
-                        if r2.status_code == 200 and r2.text.strip():
-                            parse_fasta(r2.text, sequences)
-                        else:
-                            print(f"    ⚠️ Retry sub-chunk still failed (HTTP {r2.status_code}, {len(sub_chunk)} accessions): {sub_chunk[:3]}...")
-                    except Exception as e2:
-                        print(f"    ⚠️ Retry sub-chunk raised {e2}: {sub_chunk[:3]}...")
-                    time.sleep(request_delay)
-        except Exception as e:
-            print(f"⚠️ Sequence batch {bi}/{n_batches} raised an exception ({len(chunk)} accessions): {e}")
+        if not fetch_chunk(chunk):
+            failed_batches += 1
+            for j in range(0, len(chunk), retry_batch_size):
+                fetch_chunk(chunk[j:j + retry_batch_size])
+                time.sleep(request_delay)
         if bi % 10 == 0 or bi == n_batches:
-            print(f"  Fetched sequences: {len(sequences)} / {len(clean_ids)} so far (batch {bi}/{n_batches})...")
+            print(f"  Fetched sequences: {len(sequences)} / {len(clean_ids)} so far (batch {bi}/{n_batches}, "
+                  f"{failed_batches} batch(es) needed a retry)...")
         time.sleep(request_delay)
+
+    missing = [pid for pid in clean_ids if pid not in sequences]
+    if missing:
+        print(f"  {len(missing)} accession(s) still missing after the batch requests -- fetching them one by one...")
+        with ThreadPoolExecutor(max_workers=single_workers) as executor:
+            for pid, seq in zip(missing, executor.map(fetch_sequence_single, missing)):
+                if seq:
+                    sequences[pid] = seq
+        still = [pid for pid in missing if pid not in sequences]
+        print(f"  One-by-one fallback recovered {len(missing) - len(still)} / {len(missing)}"
+              + (f"; no sequence for: {still[:10]}{'...' if len(still) > 10 else ''}" if still else ""))
     return sequences
 
 
@@ -567,7 +608,15 @@ def compute_protein_clusters(df, protein_col="Protein_ID", min_seq_id=0.3, work_
     n_clusters = len(set(cluster_map.values()))
     print(f"✅ {len(unique_ids)} proteins -> {n_clusters} clusters at {min_seq_id * 100:.0f}% identity")
 
-    if cache_path:
+    # A protein without sequence is a singleton cluster, so its homologs are NOT grouped
+    # with it and may straddle train and test. Such a mapping is never cached: a later
+    # run would otherwise reuse it as if complete, and the leak would become permanent.
+    no_sequence = [pid for pid in unique_ids if str(pid).split('-')[0].strip() not in sequences]
+    if no_sequence:
+        print(f"⚠️ {len(no_sequence)} protein(s) without sequence are singleton clusters (their homologs are not "
+              f"grouped with them): {no_sequence[:10]}{'...' if len(no_sequence) > 10 else ''}. "
+              f"The cluster mapping is NOT cached, so the next run retries them.")
+    elif cache_path:
         pd.DataFrame({protein_col: list(cluster_map.keys()), "Cluster_ID": list(cluster_map.values())}).to_csv(cache_path, index=False)
         print(f"Cached cluster mapping to {cache_path}")
 
@@ -990,7 +1039,7 @@ def search_eve_scores(df, eve_dir):
             url = f"https://rest.uniprot.org/uniprotkb/search?query={query}&fields=accession,id&size={chunk_size}"
 
             try:
-                response = requests.get(
+                response = http_cache.get(
                     url, headers={"Accept": "application/json"}, timeout=20
                 )
                 if response.status_code == 200:
@@ -1118,7 +1167,7 @@ def search_eve_scores_for_concepts(df, eve_dir: str, gene_id: str, col_mutation_
         url = f"https://rest.uniprot.org/uniprotkb/search?query={query}&fields=accession,id&size=1"
 
         try:
-            response = requests.get(
+            response = http_cache.get(
                 url, headers={"Accept": "application/json"}, timeout=20
             )
             if response.status_code == 200:
@@ -1218,6 +1267,74 @@ def search_eve_scores_for_concepts(df, eve_dir: str, gene_id: str, col_mutation_
         print(f"Critical error while merging DataFrames: {e}")
         raise e
 
+def train_one_epoch(model, train_loader, criterion, optimizer, device, epoch, threshold=0.5):
+    """One pass over `train_loader` with backpropagation. Returns (mean full loss, accuracy %)."""
+    total_train_loss = 0.0
+    model.train()
+    correct = 0
+    total = 0
+
+    pbar = tqdm(train_loader, leave=False)
+    pbar.set_description(f"Epoch {epoch+1}")
+
+    for batch in pbar:
+        # All data is moved to device
+        esm_repr = batch['esm_repr'].to(device)
+        ptm_type = batch['ptm_type'].to(device)
+        loc = batch['loc_label'].to(device)
+        dom = batch['domain_label'].to(device)
+        wt = batch['wt_aa'].to(device)
+        mut = batch['mut_aa'].to(device)
+        dist = batch['distance_to_ptm'].to(device)
+        sequence_window = batch['sequence_window'].to(device)
+
+        features = batch['wt_features_3d'].to(device)
+        ptm_graph = batch['ptm_graph_features'].to(device)
+        graph = batch_graph_to_device(batch, device)
+
+        targets = batch['effect_label'].to(device).float().unsqueeze(1)
+
+        optimizer.zero_grad()
+
+        # Forward pass and loss function calculation
+        # NOTE: esm_score is deliberately not passed to the model (see model.py) --
+        # it stays available in `batch` for diagnostics elsewhere, just unused here.
+        output, concepts, recon_pred, recon_target = model(
+            esm_repr, ptm_type, loc, dom, wt, mut, dist, sequence_window, features, ptm_graph, graph=graph
+        )
+
+        probs = torch.sigmoid(output)
+        loss = loss_fn(output, targets, probs, concepts, criterion, device, epoch,
+                        recon_pred=recon_pred, recon_target=recon_target)
+
+        preds = (probs > threshold).float()
+
+        correct += (preds == targets).sum().item()
+        total += targets.size(0)
+        total_train_loss += loss.item()
+
+        # Backpropagation
+        loss.backward()
+        optimizer.step()
+
+        # Update progress bar
+        acc = 100 * correct / total
+        pbar.set_postfix(Loss=f"{loss.item():.4f}", Acc=f"{acc:.2f}%")
+
+    return total_train_loss / max(len(train_loader), 1), 100 * correct / max(total, 1)
+
+
+def _checkpoint(model, metadata):
+    checkpoint = {
+        'state_dict': model.state_dict(),
+        'esm_dim': model.esm_dim(),
+        'vocab_size': model.total_vocab_size()
+    }
+    if metadata is not None:
+        checkpoint.update(metadata)
+    return checkpoint
+
+
 def train(model, train_loader, valid_loader, criterion, optimizer, device, num_epochs=100, save_path='best_model.pth', threshold=0.5, metadata=None):
     """Function for training, evaluation and saving of the best models.
     For each epoch, accuracy and train loss is measured over every batch. Every 5 epochs, the
@@ -1234,91 +1351,56 @@ def train(model, train_loader, valid_loader, criterion, optimizer, device, num_e
     device (torch.device): Device in which training will be performed (CPU or CUDA).
     num_epochs (int): Number of training epochs (default: 100).
     save_path (str): Output path where best model weights will be saved (default: 'best_model.pth').
+    Returns:
+    int: Epoch (1-based) of the saved checkpoint (best validation AUPRC); 0 if none was saved.
     """
-    
+
     # AUPRC will start below any achievable value
     best_auprc = -1.0
-    
+    best_epoch = 0
+
     for epoch in range(num_epochs):
-        total_train_loss = 0.0
-        model.train()
-        correct = 0
-        total = 0
-        
-        pbar = tqdm(train_loader, leave=False)
-        pbar.set_description(f"Epoch {epoch+1}")
-        
-        for batch in pbar:
-            # All data is moved to device
-            esm_repr = batch['esm_repr'].to(device)
-            ptm_type = batch['ptm_type'].to(device)
-            loc = batch['loc_label'].to(device)
-            dom = batch['domain_label'].to(device)
-            wt = batch['wt_aa'].to(device)
-            mut = batch['mut_aa'].to(device)
-            dist = batch['distance_to_ptm'].to(device)
-            sequence_window = batch['sequence_window'].to(device)
-
-            features = batch['wt_features_3d'].to(device)
-            ptm_graph = batch['ptm_graph_features'].to(device)
-            graph = batch_graph_to_device(batch, device)
-
-            targets = batch['effect_label'].to(device).float().unsqueeze(1)
-
-            optimizer.zero_grad()
-
-            # Forward pass and loss function calculation
-            # NOTE: esm_score is deliberately not passed to the model (see model.py) --
-            # it stays available in `batch` for diagnostics elsewhere, just unused here.
-            output, concepts, recon_pred, recon_target = model(
-                esm_repr, ptm_type, loc, dom, wt, mut, dist, sequence_window, features, ptm_graph, graph=graph
-            )
-
-            probs = torch.sigmoid(output)
-            loss = loss_fn(output, targets, probs, concepts, criterion, device, epoch,
-                            recon_pred=recon_pred, recon_target=recon_target)
-            
-            preds = (probs > threshold).float() 
-            
-            correct += (preds == targets).sum().item()
-            total += targets.size(0)
-            total_train_loss += loss.item()
-
-            # Backpropagation
-            loss.backward()
-            optimizer.step()
-
-            # Update progress bar
-            acc = 100 * correct / total
-            pbar.set_postfix(Loss=f"{loss.item():.4f}", Acc=f"{acc:.2f}%")
+        train_loss, _ = train_one_epoch(model, train_loader, criterion, optimizer, device, epoch, threshold)
 
         # Best model is saved every 5 epochs
         if (epoch + 1) % 5 == 0:
             model.eval()
 
-            # Validation AUPRC (checkpoint selection), BCE and accuracy
+            # Validation AUPRC (checkpoint selection), plus AUC, Spearman, BCE and accuracy
             actual_labels, predictions, val_loss, val_probs, _ = evaluate_model(model, valid_loader, criterion, device, epoch, threshold=threshold)
             val_acc = (np.array(actual_labels) == np.array(predictions)).mean() * 100
             val_auprc = average_precision_score(actual_labels, val_probs)
+            val_auc = roc_auc_score(actual_labels, val_probs)
+            val_spearman = spearmanr(val_probs, actual_labels).correlation
 
-            print(f"Epoch {epoch+1} | Train Loss (full): {total_train_loss / len(train_loader):.4f} | Val BCE: {val_loss:.4f} | Val Acc: {val_acc:.2f}% | Val AUPRC: {val_auprc:.4f}")
+            print(f"Epoch {epoch+1} | Train Loss (full): {train_loss:.4f} | Val BCE: {val_loss:.4f} | Val Acc: {val_acc:.2f}% "
+                  f"| Val AUPRC: {val_auprc:.4f} | Val AUC: {val_auc:.4f} | Val Spearman: {val_spearman:.4f}")
 
             # Model is saved if the validation AUPRC has improved
             if val_auprc > best_auprc:
                 best_auprc = val_auprc
-                checkpoint = {
-                    'state_dict': model.state_dict(),
-                    'esm_dim': model.esm_dim(),
-                    'vocab_size': model.total_vocab_size()
-                }
-                if metadata is not None:
-                    checkpoint.update(metadata)
-            
+                best_epoch = epoch + 1
+                # Validation metrics of the selected checkpoint, stored with it
+                val_metrics = {'auprc': float(val_auprc), 'auc': float(val_auc), 'spearman': float(val_spearman),
+                               'bce': float(val_loss), 'accuracy': float(val_acc)}
                 if save_path is not None:
-                    torch.save(checkpoint, save_path)
+                    torch.save(_checkpoint(model, {**(metadata or {}), 'best_epoch': best_epoch,
+                                                   'val_metrics': val_metrics}), save_path)
                     print(f"New record, saving model to {save_path}")
                 else:
                     print(f"Skipping storage of weights")
+    return best_epoch
+
+
+def train_fixed_epochs(model, train_loader, criterion, optimizer, device, num_epochs, save_path, threshold=0.5, metadata=None):
+    """Training WITHOUT validation, for the final model fitted on 100% of the data: exactly
+    `num_epochs` epochs (typically chosen from the checkpoint epochs of cross-validation,
+    since there is no held-out data left for early stopping), then the weights are saved."""
+    for epoch in range(num_epochs):
+        train_loss, train_acc = train_one_epoch(model, train_loader, criterion, optimizer, device, epoch, threshold)
+        print(f"Epoch {epoch+1}/{num_epochs} | Train Loss (full): {train_loss:.4f} | Train Acc: {train_acc:.2f}%")
+    torch.save(_checkpoint(model, metadata), save_path)
+    print(f"Final model saved to {save_path}")
 
 
 def assign_keyword(df, vocab, column, device, batch_size=256):
@@ -1380,54 +1462,76 @@ def assign_keyword(df, vocab, column, device, batch_size=256):
     # Return the column transformed to the N-class vocabulary
     return df[column].map(expert_mapping)
 
-def create_dataset_cross_validation(df, num_folds=5, min_seq_id=0.3, graph_store=None, valid_size=0.1, random_state=42):
-    """Creates the folds for cross-validation, grouped by homology cluster and stratified
-    by label (StratifiedGroupKFold): each fold's test set is 1/num_folds of the data.
-    Nested validation: inside each fold, a validation split is carved out of the TRAIN
-    clusters (never the fold's test), and train() selects the checkpoint with it -- so
-    each fold's test set is evaluated only once and the mean over folds is unbiased.
+def cross_validation_folds(df, num_folds=5, min_seq_id=0.3, valid_size=0.1, random_state=42,
+                           proteins_of_interest=None, cluster_cache_path=None):
+    """Cross-validation folds shared by cross_validate.py (V2) and train_v1.py (V1):
+    StratifiedGroupKFold over MMseqs2 homology clusters (no protein or homolog in two
+    splits), with the clusters of ALL the proteins of interest merged into one group, so
+    they are held out together in a single fold (the "GPCR fold"). Inside every fold a
+    validation split is carved out of the TRAIN clusters only (checkpoint selection), so
+    each fold's test set is evaluated once and the mean over folds is unbiased.
     Args:
-    df (pd.DataFrame): DataFrame containing all mutations and training features
-    num_folds (int): Number of test groups in which the algorithm will divide the dataset
-    min_seq_id (float): Sequence identity (0-1) above which proteins are grouped together
-    so homologs never straddle two splits within a fold (default: 0.3 = 30%)
-    graph_store (dict): Residue graphs (protein_graph.load_graph_store); None = no graph input
-    valid_size (float): Proportion of the WHOLE dataset used as validation in each fold (default: 0.1)
-    random_state (int): Seed for the validation carve-out (default: 42)
+    df (pd.DataFrame): Dataset (must contain Protein_ID and Effect).
+    num_folds (int): Number of folds.
+    min_seq_id (float): MMseqs2 identity (0-1) of the homology clusters.
+    valid_size (float): Proportion of the WHOLE dataset used as validation in each fold.
+    random_state (int): Seed of the fold assignment and of the validation carve-out.
+    proteins_of_interest (list): Held out together (default: constants.PROTEINS_OF_INTEREST).
+    cluster_cache_path (str): Optional cache of the cluster mapping (see protein_cluster_groups).
     Returns:
-    fold_train_loaders, fold_valid_loaders, fold_test_loaders (List[DataLoader]): One per fold
+    list of dicts, one per fold: {"fold" (1-based), "train_idx", "valid_idx", "test_idx"
+    (iloc positions), "holds_out_proteins_of_interest" (bool), "proteins_of_interest_in_test"}.
     """
-    encode_categorical_columns(df)
+    if proteins_of_interest is None:
+        proteins_of_interest = list(PROTEINS_OF_INTEREST)
+    groups = protein_cluster_groups(df, protein_col='Protein_ID', min_seq_id=min_seq_id,
+                                    cluster_cache_path=cluster_cache_path).astype(str).to_numpy()
+    poi_mask = df['Protein_ID'].isin(proteins_of_interest).to_numpy()
+    poi_groups = set(groups[poi_mask])
+    groups = np.where(np.isin(groups, list(poi_groups)), "__proteins_of_interest__", groups)
 
-    sgkf = StratifiedGroupKFold(n_splits=num_folds)
-    cluster_groups = protein_cluster_groups(df, protein_col='Protein_ID', min_seq_id=min_seq_id).to_numpy()
-
-    fold_train_loaders, fold_valid_loaders, fold_test_loaders = [], [], []
-    print(f"Generating {num_folds} balanced folds")
-
-    for fold, (train_idx, test_idx) in enumerate(sgkf.split(df, y=df['Effect'], groups=cluster_groups)):
-        # Nested validation split, from this fold's train clusters only
+    sgkf = StratifiedGroupKFold(n_splits=num_folds, shuffle=True, random_state=random_state)
+    folds = []
+    for fold, (train_idx, test_idx) in enumerate(sgkf.split(df, y=df['Effect'], groups=groups), start=1):
         valid_frac_of_train = valid_size / (len(train_idx) / len(df))
         if not 0 < valid_frac_of_train < 1:
-            raise ValueError(f"valid_size={valid_size} does not fit in fold {fold + 1}'s {len(train_idx)} train rows")
+            raise ValueError(f"valid_size={valid_size} does not fit in fold {fold}'s {len(train_idx)} train rows")
         gs_valid = GroupShuffleSplit(n_splits=1, test_size=valid_frac_of_train, random_state=random_state + fold)
-        tr_local, va_local = next(gs_valid.split(train_idx, groups=cluster_groups[train_idx]))
-        valid_idx, train_idx = train_idx[va_local], train_idx[tr_local]
+        tr_local, va_local = next(gs_valid.split(train_idx, groups=groups[train_idx]))
+        poi_in_test = sorted(set(df['Protein_ID'].iloc[test_idx]) & set(proteins_of_interest))
+        folds.append({
+            "fold": fold,
+            "train_idx": train_idx[tr_local],
+            "valid_idx": train_idx[va_local],
+            "test_idx": test_idx,
+            "holds_out_proteins_of_interest": bool(poi_in_test),
+            "proteins_of_interest_in_test": poi_in_test,
+        })
+        part = df.iloc[test_idx]
+        print(f"Fold {fold}/{num_folds}: train {len(tr_local)} | valid {len(va_local)} | test {len(test_idx)} rows, "
+              f"{part['Protein_ID'].nunique()} test proteins, benign {(part['Effect'] == 0).mean():.1%}"
+              + (f" | PROTEINS OF INTEREST HELD OUT: {poi_in_test}" if poi_in_test else ""))
+    absent = [p for p in proteins_of_interest if p not in set(df['Protein_ID'])]
+    if absent:
+        print(f"⚠️ Proteins of interest not in the dataset: {absent}")
+    return folds
 
-        train_df = df.iloc[train_idx]
-        valid_df = df.iloc[valid_idx]
-        test_df = df.iloc[test_idx]
 
-        print(f"\n📊 --- FOLD {fold + 1}/{num_folds} ---")
-        print(f"  - Train: {len(train_df)} | Valid: {len(valid_df)} | Test: {len(test_df)} samples")
-        print(f"  - Unique proteins in Test Set: {test_df['Protein_ID'].nunique()}")
-        print(f"  - Proportion of benign mutations in Test Set:\n{test_df['Effect'].value_counts(normalize=True).to_dict()}")
+def create_dataset_cross_validation(df, num_folds=5, min_seq_id=0.3, graph_store=None, valid_size=0.1, random_state=42,
+                                    proteins_of_interest=None):
+    """DataLoaders of the cross_validation_folds folds (see there). Returns
+    fold_train_loaders, fold_valid_loaders, fold_test_loaders (one per fold) and the
+    fold descriptions (which fold holds the proteins of interest out, test indices...)."""
+    encode_categorical_columns(df)
+    folds = cross_validation_folds(df, num_folds=num_folds, min_seq_id=min_seq_id, valid_size=valid_size,
+                                   random_state=random_state, proteins_of_interest=proteins_of_interest)
+    fold_train_loaders, fold_valid_loaders, fold_test_loaders = [], [], []
+    for f in folds:
+        fold_train_loaders.append(build_loader(df.iloc[f["train_idx"]], shuffle=True, graph_store=graph_store))
+        fold_valid_loaders.append(build_loader(df.iloc[f["valid_idx"]], shuffle=False, graph_store=graph_store))
+        fold_test_loaders.append(build_loader(df.iloc[f["test_idx"]], shuffle=False, graph_store=graph_store))
+    return fold_train_loaders, fold_valid_loaders, fold_test_loaders, folds
 
-        fold_train_loaders.append(build_loader(train_df, shuffle=True, graph_store=graph_store))
-        fold_valid_loaders.append(build_loader(valid_df, shuffle=False, graph_store=graph_store))
-        fold_test_loaders.append(build_loader(test_df, shuffle=False, graph_store=graph_store))
-
-    return fold_train_loaders, fold_valid_loaders, fold_test_loaders
 
 def evaluate_baseline(df, threshold, score_column, label_column='Effect', criterion='low_pathogenic'):
     # 1. NaN cleanup: Filter DF to retain only rows with valid data in both columns

@@ -13,9 +13,16 @@ build/
 *.code-workspace
 .DS_Store
 
+# OneDrive conflict copies ("file-PCNAME.py") and backups
+*-LAPTOP-*
+*.backup.*
+*.bak
+*.bkp
+
 # Logs and redirected stdout
 *.log
 salida*.csv
+salida*
 
 # Images (architecture diagrams are kept for the README)
 *.png
@@ -34,7 +41,15 @@ salida*.csv
 *.npz
 graph_store/
 protein_graphs/
+dataset_*/
+
+# Results (only the small inputs in data/ are tracked)
 results*/
+figures/
+/*.csv
+/*.xlsx
+/*.txt
+*.pdf
 
 # Batch working directories
 work/
@@ -56,3 +71,4 @@ prueba_log.py
 quantify_salt_bridge_overload.py
 window_graph_coverage.py
 README_v2.md
+2026_Juan_Diaz_AIinM.pdf

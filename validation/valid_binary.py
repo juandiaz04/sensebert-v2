@@ -48,7 +48,7 @@ from sklearn.tree import DecisionTreeRegressor, plot_tree
 from sensebert.utils import *
 from sensebert.constants import AA_TO_IDX, VOCAB_DOMAIN, VOCAB_PTM, VOCAB_LOCALIZATION, PROTEINS_OF_INTEREST
 
-from sensebert.model import SenseBERT
+from sensebert.model import SenseBERT, free_objective_of
 from sensebert.protein_graph import load_graph_store
 
 
@@ -163,6 +163,17 @@ def val_loop():
             'the splits will not match the training ones (possible leakage).')
     return given
 
+  # Checkpoints of cross_validate.py were not trained on train.py's split: their test-set
+  # metrics here would not be on unseen data
+  if trained_meta.get('trained_on_all_data'):
+    print('⚠️ This is the FINAL model of cross_validate.py, trained on 100% of the data: it has seen every '
+          'test mutation below, so these metrics are NOT a performance estimate. Report the cross-validation '
+          'metrics (cross_validation/metrics/cv_summary.csv) instead; use this model for inference.')
+  elif trained_meta.get('cv_fold') is not None:
+    print(f"⚠️ This is the checkpoint of CV fold {trained_meta['cv_fold']}, trained on a different split than "
+          "the one rebuilt here: part of this test set was in its training data. Its unbiased metrics are the "
+          "ones cross_validate.py computed on its own fold.")
+
   min_seq_id = split_param('min_seq_id', args.min_seq_id, 0.3)
   test_size = split_param('test_size', args.test_size, 0.2)
   valid_size = split_param('valid_size', args.valid_size, 0.1)
@@ -221,7 +232,8 @@ def val_loop():
   esm_dim = len(df['esm_embedding'].iloc[0])
   # Graph input stats come from the checkpoint's buffers via load_state_dict
   model = SenseBERT(
-      esm_dim=esm_dim, total_vocab_size=vocab_size, use_blosum_init=False, use_graph=uses_graph
+      esm_dim=esm_dim, total_vocab_size=vocab_size, use_blosum_init=False, use_graph=uses_graph,
+      free_objective=free_objective_of(state_dict),
   )
   model.load_state_dict(state_dict)
   model.to(device)

@@ -78,7 +78,8 @@ Pass the downloaded `.pth` file with `--weights` to the validation and inference
 │   ├── ptm_graph_features.py      # PTM proximity features on the contact graph
 │   ├── create_dataset.py          # UniProt / structure / ESM helpers (CLI: scripts/create_dataset.py)
 │   ├── foldx_features.py          # FoldX helpers (CLI: scripts/foldx_features.py)
-│   └── predict.py                 # Inference helpers (CLI: scripts/predict.py)
+│   ├── predict.py                 # Inference helpers (CLI: scripts/predict.py)
+│   └── http_cache.py              # Shared disk cache of every download (SENSEBERT_CACHE)
 ├── scripts/                       # Pipeline entry points
 │   ├── create_dataset.py          # Step 1: UniProt data collection, 3D features, ESM embeddings
 │   ├── foldx_features.py          # Step 2: FoldX stability/binding ddG features
@@ -87,6 +88,8 @@ Pass the downloaded `.pth` file with `--weights` to the validation and inference
 │   ├── split.py                   # Optional: builds and inspects the train/valid/test split without training
 │   ├── train.py                   # Training
 │   ├── cross_validate.py          # K-fold cross-validation
+│   ├── cross_validate_resume.py   # Finishes an interrupted cross-validation run
+│   ├── train_v1.py                # SenseBERT V1 (no graph): single split or K-fold + final model
 │   ├── predict.py                 # Inference for a single mutation
 │   └── predict_full_protein.py    # Inference for every possible missense mutation in a protein
 ├── validation/
@@ -116,6 +119,12 @@ All commands below are run from the repository root.
 ## Dataset generation
 
 The dataset is built in four steps. Every step resumes where it left off: progress is saved as it goes, and proteins that are already processed are skipped on a re-run.
+
+Every download (UniProt, EBI Proteins API, PDBe, RCSB, AlphaFold DB) goes through a shared disk cache (`sensebert/http_cache.py`), so each structure and UniProt entry is downloaded once and reused by every step, run and dataset. The cache lives in `~/.cache/sensebert` unless the `SENSEBERT_CACHE` environment variable points elsewhere (`SENSEBERT_CACHE=off` disables it). Only successful answers and definitive "not found" answers are stored; network errors, timeouts and rate-limit answers are retried on the next run. Delete the folder, or one host subfolder such as `rest.uniprot.org/`, to download fresh data.
+
+```bash
+export SENSEBERT_CACHE=/mnt/Pandora/juand/sensebert_cache
+```
 
 **1. Base dataset** (`scripts/create_dataset.py`)
 
@@ -176,8 +185,27 @@ python scripts/train.py --input dataset_final.pkl --output results/ [--graphs gr
 
 ```bash
 python scripts/cross_validate.py --input dataset_final.pkl --output results_cv/ --num-folds 5 \
-    --num-epochs 60 --learning-rate 1e-6 --device cuda [--graphs graph_store/]
+    --cv-epochs 60 [--final-epochs 50] --learning-rate 1e-6 --device cuda [--graphs graph_store/]
 ```
+
+The folds group homologous proteins (MMseqs2 clusters), and the proteins of interest (FSHR, TSHR, ADRB2) with their homologs are held out together in one fold, the GPCR fold. Each fold's weights are saved in `results_cv/cross_validation/weights/fold_<k>_best_model.pth`; the GPCR fold's file ends in `_GPCR_heldout`, and `cross_validation/folds.json` lists the test proteins of every fold. After the folds, the final model is trained on 100% of the data for `--final-epochs` epochs (default: the median checkpoint epoch of the folds) and saved in `results_cv/final/weights/final_model.pth`. No data is left to evaluate it, so report the cross-validation metrics (`cross_validation/metrics/cv_summary.csv`) and use the final model for inference. `--skip-final` runs only the cross-validation.
+
+If a cross-validation run stops halfway (crash, Ctrl+C, a closed session), finish it in place with `scripts/cross_validate_resume.py`. It reuses the run's split from `folds.json`, trains only the folds that did not finish, re-evaluates the finished ones from their weights, rewrites the summary and trains the final model:
+
+```bash
+python scripts/cross_validate_resume.py --run-dir results_cv/ --input dataset_final.pkl --device cuda [--dry-run]
+```
+
+Runs made before `args.json` existed need the same training arguments as the original command (`--cv-epochs`, `--learning-rate`, `--graphs`, ...).
+
+**SenseBERT V1** (no residue graph, no 3D features; `SenseBERT_v1` in `sensebert/model.py`) uses the same splits:
+
+```bash
+python scripts/train_v1.py --input dataset.pkl --output results_v1/ --device cuda
+python scripts/train_v1.py --input dataset.pkl --output results_v1_cv/ --device cuda --cv 5 --cv-epochs 100 [--final-epochs 40]
+```
+
+Without `--cv` it trains one train/validation/test split. With `--cv K` it saves the fold weights and the final model as `cross_validate.py` does.
 
 ## Validation
 
