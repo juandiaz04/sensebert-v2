@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sensebert"
+version = "2.0.0"
+description = "SenseBERT: missense variant effect prediction from ESM embeddings, UniProt context and protein graphs"
+requires-python = ">=3.11"
+
+[tool.setuptools]
+packages = ["sensebert"]
+
+[tool.setuptools.package-data]
+sensebert = ["constants.json"]

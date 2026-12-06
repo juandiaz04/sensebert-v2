@@ -1,27 +1,74 @@
-# =============================================================================
-# Solo se sube código. Lista blanca: se ignora todo y se readmite
-# explícitamente lo que es código o configuración necesaria para ejecutarlo.
-# Para subir un archivo nuevo de otro tipo, añade aquí una línea "!nombre".
-# =============================================================================
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+.ipynb_checkpoints/
 
-# 1. Ignorar todo (también datasets, resultados, pesos, logs, figuras, grafos,
-#    particiones, salidas de FoldX/MMseqs2, .pkl, .csv, .png, ...)
-*
+# Editor / OS
+*.swp
+*.swo
+*~
+.vscode/
+*.code-workspace
+.DS_Store
 
-# 2. Readmitir solo los archivos de la raíz (git no entra en carpetas
-#    ignoradas, así que ninguna carpeta de datos o resultados se sube)
-!/*.py
-!/*.ipynb
-!/environment.yml
-!/README.md
-!/.gitignore
-!/constants.json
+# OneDrive conflict copies ("file-PCNAME.py") and backups
+*-LAPTOP-*
+*.backup.*
+*.bak
+*.bkp
 
-# 3. Aunque tengan extensión de código, no subir:
-# copias en conflicto de OneDrive ("archivo-NOMBRE-PC.py")
-/*-LAPTOP-*
-# copias de seguridad
-/*.backup.*
-/*.bak
-# scripts de pruebas sueltas
-/prueba_*.py
+# Logs and redirected stdout
+*.log
+salida*.csv
+salida*
+
+# Images (architecture diagrams are kept for the README)
+*.png
+*.jpg
+!architecture/*.png
+
+# Datasets, graph stores and model weights (too large for GitHub)
+*.pkl
+*.pkl.gz
+*.pkl.tmp
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.npy
+*.npz
+graph_store/
+protein_graphs/
+dataset_*/
+
+# Results (only the small inputs in data/ are tracked)
+results*/
+figures/
+/*.csv
+/*.xlsx
+/*.txt
+*.pdf
+
+# Batch working directories
+work/
+data_partitions_complete/
+foldx_repro_work/
+foldx_work/
+mmseqs_work/
+partitions/
+ptm_graph_work/
+
+# Unused files
+ejemplo_api.json
+eco.obo
+foldx_subset.csv
+load_dataset.ipynb
+print_result.py
+protein_clusters_id30.csv
+prueba_log.py
+quantify_salt_bridge_overload.py
+window_graph_coverage.py
+README_v2.md
+2026_Juan_Diaz_AIinM.pdf

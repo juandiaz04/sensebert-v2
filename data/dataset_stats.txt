@@ -1,0 +1,47 @@
+
+============================================================
+                 ESTADÍSTICAS DEL PARTICIONADO
+============================================================
+TOTAL DATASET:
+  - Mutaciones BENIGNAS   (Effect=0): 348,746
+  - Mutaciones PATOGÉNICAS (Effect=1): 154,432
+  - Proteínas ÚNICAS                 : 14,035
+  - Mutaciones / proteína (Mean ± SD): 35.852 ± 162.401
+  - Total mutaciones                 : 503,178
+============================================================
+TRAIN SET:
+  - Mutaciones BENIGNAS   (Effect=0): 278,638
+  - Mutaciones PATOGÉNICAS (Effect=1): 123,179
+  - Proteínas ÚNICAS                 : 11,228
+  - Mutaciones / proteína (Mean ± SD): 35.787 ± 161.303
+  - Total mutaciones                 : 401,817
+------------------------------------------------------------
+TEST SET:
+  - Mutaciones BENIGNAS   (Effect=0): 70,108
+  - Mutaciones PATOGÉNICAS (Effect=1): 31,253
+  - Proteínas ÚNICAS                 : 2,807
+  - Mutaciones / proteína (Mean ± SD): 36.110 ± 166.754
+  - Total mutaciones                 : 101,361
+============================================================
+
+>>> Archivos guardados correctamente en:
+  - train_df.pkl
+  - test_df.pkl
+count    14035.000000
+mean        35.851657
+std        162.401495
+min          1.000000
+25%          3.000000
+50%          7.000000
+75%         22.000000
+max       6761.000000
+Name: count, dtype: float64
+
+Top 5 proteínas con más mutaciones:
+Protein_ID
+P51587    6761
+Q8WZ42    4410
+P38398    4379
+E7EQW4    4379
+H0Y8D8    4333
+Name: count, dtype: int64
