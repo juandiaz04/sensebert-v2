@@ -22,7 +22,7 @@ V2 has a mixed layer whose neurons specialize in two tasks: binary classificatio
 
 When published:
 
-- Giving Sense to Missense: An Explainable AI Pipeline for Predicting Functional Mutations in 7TMD Receptors (2026, ACS-MS).
+- Giving Sense to Missense: An Explainable AI Pipeline for Predicting Functional Mutations in 7TMD Receptors (2026, AIiM).
 - Análisis estructural y funcional del receptor de la hormona foliculoestimulante (FSHR): impacto de variantes genéticas y modificaciones postraduccionales en la interacción con FSH y en la señalización celular (2026, Archivo Digital UPM).
 
 ## Installation
